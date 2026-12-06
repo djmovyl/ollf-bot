@@ -753,7 +753,7 @@ def parse_lineups(md):
     return sections or None
 
 
-def our_lineup(md, proto):
+def our_lineup(md, proto, our_name=None):
     for label, text in (("protocol", proto), ("main", md)):
         if not text:
             continue
@@ -761,7 +761,9 @@ def our_lineup(md, proto):
         if not secs:
             continue
         print("Составы из", label, ":", [s[0] for s in secs][:8], "...")
-        cand = [pl for t, pl in secs if OUR_KEY.upper() in t.upper()]
+        cand = [pl for t, pl in secs
+                if OUR_KEY.upper() in t.upper()
+                or (our_name and t.strip() == our_name.strip())]
         if cand:
             best = max(cand, key=len)
             if len(best) >= 5:
@@ -931,30 +933,50 @@ def live_events(html):
     out.reverse()
     return out
 
+def name_variants(name):
+    """Варианты имени команды: полное, без города ('г.Казань'),
+    первые два слова."""
+    vs = [name]
+    n = re.sub(r"\s*г\.\s*\S+\s*$", "", name).strip()
+    if n and n not in vs:
+        vs.append(n)
+    w = n.split()
+    if len(w) >= 2:
+        short = " ".join(w[:2])
+        if short not in vs:
+            vs.append(short)
+    return vs
+
+
+def find_name_pos(text, name):
+    for v in name_variants(name):
+        i = text.find(v)
+        if i >= 0:
+            return i
+    return -1
 
 def html_score(html, t1=None, t2=None):
-    """Текущий счёт из HTML-шапки страницы матча: в лайве шапка
-    обновляется в реальном времени ('7 : 2'), а лента событий счёт
-    не содержит. Ищем счёт между первыми вхождениями имён команд
-    в снятом тегами тексте. Цифры больше 15 отсекаем — это время
-    ('19:30'), а не счёт."""
     if not html:
         return None
     text = html_text(html)
     if not text:
         return None
-    if t1 and t2:
-        i1 = text.find(t1)
-        i2 = text.find(t2)
-        if i1 < 0 or i2 < 0:
-            return None
-        a, b = min(i1, i2), max(i1, i2)
-        zone = text[a: b + 200]
-    else:
-        zone = text[:3000]
+    zone = text[:8000]
     for m in SCORE_ANY.finditer(zone):
         x, y = int(m.group(1)), int(m.group(2))
         if x > 15 or y > 15:
+            continue
+        if not (t1 and t2):
+            print("Счёт из HTML-шапки:", x, ":", y)
+            return [x, y]
+        lo = max(0, m.start() - 250)
+        win = zone[lo: m.end() + 250]
+        p1 = find_name_pos(win, t1)
+        p2 = find_name_pos(win, t2)
+        if p1 < 0 or p2 < 0:
+            continue
+        s_pos = m.start() - lo
+        if not ((p1 < s_pos < p2) or (p2 < s_pos < p1)):
             continue
         print("Счёт из HTML-шапки:", x, ":", y)
         return [x, y]
@@ -1004,11 +1026,11 @@ def final_score_from_page(md, t1=None, t2=None):
         if a > 15 or b > 15:
             continue
         if t1 and t2:
-            lo = max(0, m.start() - 200)
+            lo = max(0, m.start() - 250)
             hi = m.end() + 200
             win = zone[lo:hi]
-            p1 = win.find(t1)
-            p2 = win.find(t2)
+            p1 = find_name_pos(win, t1)
+            p2 = find_name_pos(win, t2)
             if p1 < 0 or p2 < 0:
                 print("Кандидат счёта отклонён (нет полного имени "
                       "команды рядом):", a, "-", b)
@@ -1086,11 +1108,6 @@ def render_post(ev):
 
 
 def build_events(md, html, proto, lineup, t1=None, t2=None):
-    """Сборка событий матча: тип, минута, счёт, наши/соперник.
-    Приоритет — живая лента из HTML: тип по классу svg-иконки,
-    команда по team_id из бейджа, счёт — текущий из HTML-шапки
-    (в лайв-ленте счёта нет). Протокол — запасной источник, для него
-    работает старая логика (направление гола по счёту протокола)."""
     our_names = set(n for _, n, _ in lineup) if lineup else set()
     if not our_names:
         print("ВНИМАНИЕ: состав пуст — «наши/соперник» определяем "
@@ -1101,19 +1118,36 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
         if OUR_KEY in name.upper():
             our_tid = tid
     if our_tid is None:
+        # Наша команда в этом матче — та же, что и в анонсе
+        our_name = t1 if OUR_IS_HOME else t2
+        our_tid = team_ids.get(our_name) if our_name else None
+    if our_tid is None:
         our_tid = OUR_TEAM_ID
         print("team_id нашей команды не найден на странице — "
               "фолбэк:", our_tid)
     else:
         print("team_id нашей команды:", our_tid)
+    id1 = team_ids.get(t1) if t1 else None
+    id2 = team_ids.get(t2) if t2 else None
     page_score = html_score(html, t1, t2) if (html and t1 and t2) else None
     live_evs = live_events(html)
     if live_evs:
         print("Лайв-события из HTML:", len(live_evs))
-    raw_evs = live_evs + merge_events(md, proto)
+    proto_evs = merge_events(md, proto)
+    # Карточка из протокола, у которой на той же минуте и с тем же
+    # игроком в лайв-ленте уже есть событие — это дубль гола без счёта
+    if live_evs:
+        proto_evs = [e for e in proto_evs
+                     if e["et"] != "card"
+                     or not any(l["minute"] == e["minute"]
+                                and l["players"] and e["players"]
+                                and l["players"][0] == e["players"][0]
+                                for l in live_evs)]
+    raw_evs = live_evs + proto_evs
     events = []
     seen = set()
-    for e in raw_evs:
+    score = [0, 0]
+    for e in sorted(raw_evs, key=lambda e: e["minute"]):
         key = (e["minute"], e["et"],
                e["players"][0] if e["players"] else "?")
         if key in seen:
@@ -1134,7 +1168,18 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
             ev["ours"] = OUR_IS_HOME == (e["scoring"] == "home")
         else:
             ev["ours"] = any(p in our_names for p in e["players"])
-        ev["score"] = e.get("score") or (page_score or [0, 0])
+        if e["et"] in ("goal", "autogoal"):
+            if "team_id" in e and e.get("team_id") is not None \
+                    and (id1 is not None or id2 is not None):
+                if e["team_id"] == id1:
+                    score[0] += 1
+                elif e["team_id"] == id2:
+                    score[1] += 1
+            elif ev["ours"]:
+                score[0 if OUR_IS_HOME else 1] += 1
+            else:
+                score[1 if OUR_IS_HOME else 0] += 1
+        ev["score"] = page_score[:] if page_score else score[:]
         events.append(ev)
     events.sort(key=lambda e: e["minute"])
     return events
