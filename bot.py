@@ -27,7 +27,7 @@ OUR_KEY = "ITPROVIDER"
 # Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
 # получает test_live (реплей), плановые прогоны по cron — боевой prod.
 # Значение в коде — только фолбэк для локального запуска.
-MODE = os.environ.get("BOT_MODE", "test_log")
+MODE = os.environ.get("BOT_MODE", "prod")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
 MATCH_URL = "https://ollf.ru/match/5905648"
