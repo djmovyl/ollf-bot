@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.41 (06.12.2026)"
+VERSION = "bot-2.42 (06.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -199,12 +199,17 @@ def send(text):
 
 def html_to_md(raw):
     """Сырой HTML в грубый маркдаун — общий конвертер для воркера,
-    прокси и прямого запроса (ссылки и списки, как у Jina)."""
+    прокси и прямого запроса (ссылки и списки, как у Jina).
+    Ссылки собираем в формат Jina [текст](адрес) — на этом формате
+    настроены все разборщики. Раньше после текста ссылки ставился
+    закрывающий \(RP\) вместо \(RB\) и получалась склейка
+    [текст)(адрес) — на ней ломались команды, составы, события и счёт.
+    Баг всплыл, когда анти-бот ОЛЛФ пропустил первый прямой запрос."""
     s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw,
                flags=re.I | re.S)
     s = re.sub(r"<a\s+[^>]*href\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
                lambda m: LB + re.sub(r"<[^>]*>", "", m.group(2)).strip()
-               + RP + LP + m.group(1) + RP, s, flags=re.I | re.S)
+               + RB + LP + m.group(1) + RP, s, flags=re.I | re.S)
     s = re.sub(r"<(br|/p|/li|/tr|/h[1-6])[^>]*>", "\n", s, flags=re.I)
     s = re.sub(r"<li[^>]*>", "* ", s, flags=re.I)
     s = re.sub(r"<img[^>]*>", " ", s, flags=re.I)
@@ -563,7 +568,7 @@ def pin_tokens(text):
         while toks and toks[0].lower() in CITY_WORDS:
             toks.pop(0)
         if toks:
-            out.append((i, " ".join(toks)))
+            out.append((i, " ".join(toks))))
         i = text.find("📍", i + 1)
     return out
 
@@ -1138,9 +1143,10 @@ def venue_from_context(ctx, dctx):
 def find_our_match(cal_md, today):
     """Ищем наш матч в календаре. Время и площадка — в соседних ячейках,
     дата — в ближайшем заголовке секции выше строки матча.
-    В пул попадают ТОЛЬКО матчи с распознанной датой «сегодня»:
-    матч без даты (сыгранный или далёкий) раньше подставлялся как
-    «матч на сегодня» и бот застревал на нём на весь день."""
+    Приоритет: матч с датой «сегодня», затем ближайший будущий.
+    Матч без распознанной даты (сыгранный или далёкий) больше
+    не подставляется как «матч на сегодня» — раньше бот из-за
+    этого застревал на чужом матче на весь день."""
     cands = []
     lines = cal_md.splitlines()
     for i, raw in enumerate(lines):
@@ -1172,12 +1178,17 @@ def find_our_match(cal_md, today):
     if not cands:
         return "", None, None, None
     tk = (today.year, today.month, today.day)
-    pool = [c for c in cands if c["date"] == tk]
-    if not pool:
-        print("В календаре нет нашего матча с датой «сегодня» "
-              "(кандидатов с именем:", len(cands), ")")
-        return "", None, None, None
-    pick = ([c for c in pool if c["upcoming"]] or pool)[0]
+    today_pool = [c for c in cands if c["date"] == tk]
+    if today_pool:
+        pick = ([c for c in today_pool if c["upcoming"]] or today_pool)[0]
+    else:
+        future = sorted([c for c in cands if c["date"] and c["date"] > tk],
+                        key=lambda c: c["date"])
+        if not future:
+            print("В календаре нет нашего матча ни на сегодня, "
+                  "ни в будущем (кандидатов с именем:", len(cands), ")")
+            return "", None, None, None
+        pick = future[0]
     print("Строка календаря:", pick["line"][:300])
     print("Контекст строки:", pick["context"][:400])
     print("Дата из календаря:", pick["date"],
@@ -1371,6 +1382,16 @@ def replay_full():
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
 
 
+def clear_match_cache(st0):
+    """Убрать матч из состояния (сыгран или без даты)."""
+    st0.pop("match_url", None)
+    st0.pop("match_url_date", None)
+    st0.pop("match_mdate", None)
+    st0.pop("match_time", None)
+    st0.pop("match_venue", None)
+    st0.pop("no_match_date", None)
+
+
 def main():
     print("ВЕРСИЯ КОДА:", VERSION)
     print("Режим:", {"prod": "БОЕВОЙ",
@@ -1384,26 +1405,55 @@ def main():
           if JINA_KEY else "не задан — только анонимный Jina")
     now = datetime.now(MSK)
     tk = now.strftime("%Y-%m-%d")
-    # Календарь качаем один раз в день: найденный матч и «пустой день»
-    # запоминаем в состоянии, чтобы не жечь запросы на каждом прогоне.
-    # Маркер OUR_KEY: заглушка анти-бота, протащенная прокси со статусом
-    # 200, не считается скачанным календарём — повторим через 5 минут
+    tk_tuple = (now.year, now.month, now.day)
+    # Логика матча по состоянию:
+    #   кэш с датой в прошлом  -> чистим, ищем следующий в календаре;
+    #   кэш с датой в будущем  -> печатаем матч и ждём день игры;
+    #   кэш с датой «сегодня»  -> работаем матч-день;
+    #   кэш без даты           -> ненадёжен, перепроверяем календарь.
+    # Календарь при поиске качаем не чаще раза в день (no_match_date).
     st0 = load_state()
     match_url = ""
     mdate = mtime = cal_venue = None
-    if st0.get("match_url") and st0.get("match_url_date") == tk:
-        match_url = st0["match_url"]
+    if st0.get("match_url"):
         md0 = st0.get("match_mdate") or []
-        mdate = (int(md0[0]), int(md0[1]), int(md0[2])) \
+        cdate = (int(md0[0]), int(md0[1]), int(md0[2])) \
             if len(md0) == 3 else None
-        mt = st0.get("match_time") or []
-        mtime = (int(mt[0]), int(mt[1])) if len(mt) == 2 else None
-        cal_venue = st0.get("match_venue")
-        print("Матч уже найден в состоянии:", match_url)
+        if cdate and cdate < tk_tuple:
+            print("Матч в кэше уже сыгран:", st0["match_url"],
+                  cdate, "— ищем следующий")
+            clear_match_cache(st0)
+            save_state(st0)
+        elif cdate and cdate > tk_tuple:
+            mt = st0.get("match_time") or []
+            ts = (format(int(mt[0]), "02d") + ":" + format(int(mt[1]),
+                                                          "02d")) \
+                if len(mt) == 2 else "уточняется"
+            print("Следующий матч найден ранее:", st0["match_url"],
+                  "| дата", cdate, "| старт", ts,
+                  "| площадка:", st0.get("match_venue") or "уточняется",
+                  "— ждём день игры")
+            return
+        elif cdate == tk_tuple:
+            match_url = st0["match_url"]
+            mdate = cdate
+            mt = st0.get("match_time") or []
+            mtime = (int(mt[0]), int(mt[1])) if len(mt) == 2 else None
+            cal_venue = st0.get("match_venue")
+            print("Настал день матча из состояния:", match_url,
+                  "| старт:", (format(mtime[0], "02d") + ":"
+                               + format(mtime[1], "02d")) if mtime
+                  else "уточняется",
+                  "| площадка:", cal_venue or "уточняется")
+        else:
+            # Кэш без даты — ненадёжен: чистим и перепроверяем календарь
+            print("Матч в кэше без даты — перепроверяем календарь")
+            clear_match_cache(st0)
+            save_state(st0)
     elif st0.get("no_match_date") == tk:
         print("Матч на сегодня не найден ранее (кэш) — выходим")
         return
-    else:
+    if not match_url:
         cal = jina(CALENDAR_URL, must_contain=OUR_KEY)
         if not cal:
             print("Календарь не скачался — выходим, повтор через 5 минут")
@@ -1414,27 +1464,39 @@ def main():
             save_state(st0)
             print("Наш матч на сегодня не найден — выходим")
             return
-        if mdate and mdate != (now.year, now.month, now.day):
-            st0["no_match_date"] = tk
-            save_state(st0)
-            print("Наш матч не сегодня:", mdate, "— выходим")
-            return
         if mdate is None:
             # Матч без распознанной даты в кэш НЕ пишем: он может
-            # оказаться чужим днём, и бот застрянет на нём до вечера.
-            # no_match_date тоже не ставим — на следующем прогоне
-            # календарь перепроверится
+            # оказаться чужим днём. no_match_date тоже не ставим —
+            # на следующем прогоне календарь перепроверится
             print("Матч найден, но дата в календаре не распознана —",
                   match_url, "— без кэша, перепроверим на следующем прогоне")
             return
+        if mdate != tk_tuple:
+            # Будущий матч: кэшируем и молчим до дня игры
+            st0["match_url"] = match_url
+            st0["match_url_date"] = tk
+            st0["match_mdate"] = list(mdate)
+            if mtime:
+                st0["match_time"] = list(mtime)
+            if cal_venue:
+                st0["match_venue"] = cal_venue
+            st0.pop("no_match_date", None)
+            save_state(st0)
+            ts = (format(mtime[0], "02d") + ":"
+                  + format(mtime[1], "02d")) if mtime else "уточняется"
+            print("Следующий матч найден:", match_url,
+                  "| дата", mdate, "| старт", ts,
+                  "| площадка:", cal_venue or "уточняется",
+                  "— ждём день игры")
+            return
         st0["match_url"] = match_url
         st0["match_url_date"] = tk
-        if mdate:
-            st0["match_mdate"] = list(mdate)
+        st0["match_mdate"] = list(mdate)
         if mtime:
             st0["match_time"] = list(mtime)
         if cal_venue:
             st0["match_venue"] = cal_venue
+        st0.pop("no_match_date", None)
         save_state(st0)
     # Страница матча: до двух попыток — источник иногда отдаёт
     # урезанную версию без шапки, тогда дата не распознаётся.
