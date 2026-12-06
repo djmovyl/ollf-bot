@@ -1470,7 +1470,7 @@ def load_page_bundle(match_url):
     tmd = tables_text()
     standings = parse_standings(tmd, t1, t2) if tmd else {}
     proto = jina(match_url + "?active=protocol")
-    lineup = our_lineup(md, proto)
+    lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
     if lineup:
         print("СОСТАВ — найдено", len(lineup), "игроков")
     else:
@@ -1779,7 +1779,7 @@ def main():
     print("Старт матча:", TIME_STR, "| Локация:", LOCATION)
 
     proto = jina(match_url + "?active=protocol")
-    lineup = our_lineup(md, proto)
+    lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
 
     st = load_state()
     if st.get("match_date") != tk:
