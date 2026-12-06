@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.42 (06.12.2026)"
+VERSION = "bot-2.43 (06.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -27,7 +27,7 @@ OUR_KEY = "ITPROVIDER"
 # Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
 # получает test_live (реплей), плановые прогоны по cron — боевой prod.
 # Значение в коде — только фолбэк для локального запуска.
-MODE = os.environ.get("BOT_MODE", "prod")
+MODE = os.environ.get("BOT_MODE", "test_log")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
 MATCH_URL = "https://ollf.ru/match/5905648"
@@ -1259,6 +1259,18 @@ def load_page_bundle(match_url):
         print("Страница матча не скачалась")
         return None
     html = jina_full_html(match_url)
+    # Дамп живого блока событий: нужен один фрагмент HTML, чтобы
+    # увидеть, как выглядят иконка события (гол/карточка), бейдж
+    # команды (team_id в URL логотипа) и таймкод. По нему соберём
+    # правильный парсер лайва — вместо угадывания по маркдауну
+    if html:
+        i = html.find("match-broadcast__event-comment")
+        if i >= 0:
+            print("---- БЛОК СОБЫТИЯ ОНЛАЙНА (HTML, для отладки) ----")
+            print(html[max(0, i - 300): i + 2500])
+        else:
+            print("Блоков онлайна в HTML не найдено "
+                  "(матч не идёт или вернулась заглушка)")
     t1, t2 = parse_teams(md)
     print("Команды:", t1, "vs", t2)
     OUR_IS_HOME = OUR_KEY in t1.upper()
@@ -1369,9 +1381,14 @@ def replay_full():
     sync_stats_safe(st, match_url=MATCH_URL)
     post_events(events, st, MATCH_URL, do_send=True)
     # --- 6. МАТЧ ЗАВЕРШЁН ---
+    # Счёт: из событий. Лайв-лента ОЛЛФ счёта в строках не содержит,
+    # поэтому нулевой счёт из событий — повод заглянуть в шапку
+    # страницы (там он обновляется в реальном времени)
     sc = events[-1]["score"] if events else None
-    if not sc:
-        sc = final_score_from_page(b["md"], t1, t2)
+    if not sc or sc == [0, 0]:
+        fs = final_score_from_page(b["md"], t1, t2)
+        if fs:
+            sc = fs
     if not sc:
         print("Итоговый счёт не определён — итоговый пост пропущен")
         return
