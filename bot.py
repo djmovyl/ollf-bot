@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.43 (06.12.2026)"
+VERSION = "bot-2.44 (06.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -27,10 +27,11 @@ OUR_KEY = "ITPROVIDER"
 # Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
 # получает test_live (реплей), плановые прогоны по cron — боевой prod.
 # Значение в коде — только фолбэк для локального запуска.
-MODE = os.environ.get("BOT_MODE", "prod")
+MODE = os.environ.get("BOT_MODE", "test_log")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
-MATCH_URL = "https://ollf.ru/match/5905648"
+# Матч для тестовых прогонов (ChessBall — ФК Группа компаний 369)
+MATCH_URL = "https://ollf.ru/match/5905518"
 START_H, START_M = 18, 0
 DURATION_MIN = 75
 # Окно состава растянуто до 20 минут до старта — при редких прогонах
@@ -89,6 +90,23 @@ PAT_TEAM = re.compile(
     LB + r"([^" + LB + RB + "!]+?)" + RB + LP
     + r"https://ollf\.ru/tournament/\d+/teams/application\?team_id=\d+",
     re.I)
+
+# --- Живая лента онлайн-табло (HTML страницы матча) ---
+# Блок события: <li class="match-broadcast__event">...</li>.
+# Внутри: время (event-min), тип — класс svg-иконки ('goal' и др.),
+# автор (comment-primary), ассистент (comment-muted) и бейдж команды
+# с team_id в URL логотипа (st.joinsport.io/team/<id>/...)
+LIVE_BLOCK = re.compile(
+    r'<li class="match-broadcast__event">(.*?)</li>', re.S)
+LIVE_MIN = re.compile(r'event-min[^>]*>\s*(\d+)\'\s*(\d+)?')
+LIVE_ICON = re.compile(r'event-ico.*?<svg class="([\w-]+)"', re.S)
+LIVE_PRIMARY = re.compile(
+    r'comment-primary">\s*([^<]+?)\s*(?:<span|</div>)')
+LIVE_MUTED = re.compile(r'comment-muted">\s*([^<]+?)\s*<')
+LIVE_TEAM = re.compile(r'comment-logo"><img src="[^"]*/team/(\d+)/')
+
+# team_id нашей команды — фолбэк, если на странице не найден
+OUR_TEAM_ID = 1381365
 
 CARD_RED = ("кк", "красн", "🟥", "red card", "удал",
             "card-red", "card_red", "redcard")
@@ -682,6 +700,20 @@ def parse_teams(md):
     return "Хозяева", "Гости"
 
 
+def parse_team_ids(md):
+    """Имя команды -> team_id из ссылок заявки в шапке матча.
+    Нужно для привязки live-событий: бейдж события содержит team_id
+    в URL логотипа — сравниваем с team_id заявки."""
+    ids = {}
+    for m in re.finditer(
+            r"\[([^!\]]+?)\]\(https://ollf\.ru/tournament/\d+/"
+            r"teams/application\?team_id=(\d+)", md):
+        name = m.group(1).strip()
+        if name and name not in ids:
+            ids[name] = int(m.group(2))
+    return ids
+
+
 def is_junk(name):
     low = name.lower()
     return any(w in low for w in JUNK)
@@ -852,6 +884,83 @@ def merge_events(md, proto):
     return evs
 
 
+def live_events(html):
+    """Живая лента из HTML страницы матча (вкладка 'Онлайн').
+    Тип события — по классу svg-иконки ('goal' и т.п.), автор — из
+    comment-primary, ассистент — из comment-muted, команда — по
+    team_id в URL логотипа бейджа. Лента идёт новыми сверху —
+    переворачиваем в порядок по возрастанию минут. Замены пропускаем,
+    неизвестная иконка печатается в лог (для отладки)."""
+    if not html or "match-broadcast__event" not in html:
+        return []
+    out = []
+    for chunk in LIVE_BLOCK.findall(html):
+        mm = LIVE_MIN.search(chunk)
+        im = LIVE_ICON.search(chunk)
+        if not mm or not im:
+            continue
+        ico = im.group(1).lower()
+        if "goal" in ico:
+            et = "goal"
+        elif "yellow" in ico or "yc" in ico:
+            et = "yellow"
+        elif "red" in ico or "rc" in ico or "redcard" in ico:
+            et = "red"
+        elif ("subst" in ico or "replace" in ico
+              or "change" in ico):
+            et = "subst"
+        else:
+            print("Лайв: НЕИЗВЕСТНАЯ иконка '" + ico
+                  + "' (для отладки):", chunk[:250])
+            continue
+        if et == "subst":
+            continue
+        players = []
+        pm = LIVE_PRIMARY.search(chunk)
+        if pm:
+            players.append(pm.group(1).strip())
+        am = LIVE_MUTED.search(chunk)
+        if am:
+            players.append(am.group(1).strip())
+        sec = int(mm.group(2)) if mm.group(2) else 0
+        minute = int(mm.group(1)) + (1 if sec > 0 else 0)
+        tm = LIVE_TEAM.search(chunk)
+        out.append({"et": et, "minute": minute, "players": players,
+                    "team_id": int(tm.group(1)) if tm else None,
+                    "score": None})
+    out.reverse()
+    return out
+
+
+def html_score(html, t1=None, t2=None):
+    """Текущий счёт из HTML-шапки страницы матча: в лайве шапка
+    обновляется в реальном времени ('7 : 2'), а лента событий счёт
+    не содержит. Ищем счёт между первыми вхождениями имён команд
+    в снятом тегами тексте. Цифры больше 15 отсекаем — это время
+    ('19:30'), а не счёт."""
+    if not html:
+        return None
+    text = html_text(html)
+    if not text:
+        return None
+    if t1 and t2:
+        i1 = text.find(t1)
+        i2 = text.find(t2)
+        if i1 < 0 or i2 < 0:
+            return None
+        a, b = min(i1, i2), max(i1, i2)
+        zone = text[a: b + 200]
+    else:
+        zone = text[:3000]
+    for m in SCORE_ANY.finditer(zone):
+        x, y = int(m.group(1)), int(m.group(2))
+        if x > 15 or y > 15:
+            continue
+        print("Счёт из HTML-шапки:", x, ":", y)
+        return [x, y]
+    return None
+
+
 def classify_card(html, tstr, player):
     if not html:
         return "yellow", ""
@@ -976,29 +1085,58 @@ def render_post(ev):
     return None
 
 
-def build_events(md, html, proto, lineup):
+def build_events(md, html, proto, lineup, t1=None, t2=None):
     """Сборка событий матча: тип, минута, счёт, наши/соперник.
-    Для голов и автоголов направление определяется по счёту протокола,
-    для автогола ours = «гол в нашу пользу»."""
+    Приоритет — живая лента из HTML: тип по классу svg-иконки,
+    команда по team_id из бейджа, счёт — текущий из HTML-шапки
+    (в лайв-ленте счёта нет). Протокол — запасной источник, для него
+    работает старая логика (направление гола по счёту протокола)."""
     our_names = set(n for _, n, _ in lineup) if lineup else set()
     if not our_names:
-        print("ВНИМАНИЕ: состав пуст — карточки могут "
-              "неверно определить «наши/соперник»")
-    raw_evs = merge_events(md, proto)
+        print("ВНИМАНИЕ: состав пуст — «наши/соперник» определяем "
+              "по team_id бейджа")
+    team_ids = parse_team_ids(md)
+    our_tid = None
+    for name, tid in team_ids.items():
+        if OUR_KEY in name.upper():
+            our_tid = tid
+    if our_tid is None:
+        our_tid = OUR_TEAM_ID
+        print("team_id нашей команды не найден на странице — "
+              "фолбэк:", our_tid)
+    else:
+        print("team_id нашей команды:", our_tid)
+    page_score = html_score(html, t1, t2) if (html and t1 and t2) else None
+    live_evs = live_events(html)
+    if live_evs:
+        print("Лайв-события из HTML:", len(live_evs))
+    raw_evs = live_evs + merge_events(md, proto)
     events = []
+    seen = set()
     for e in raw_evs:
-        ev = {"et": e["et"], "minute": e["minute"], "score": e["score"],
+        key = (e["minute"], e["et"],
+               e["players"][0] if e["players"] else "?")
+        if key in seen:
+            continue
+        seen.add(key)
+        ev = {"et": e["et"], "minute": e["minute"],
               "player": e["players"][0] if e["players"] else "?",
-              "assist": e["players"][1] if len(e["players"]) > 1 else None}
+              "assist": e["players"][1] if len(e["players"]) > 1
+              else None}
         if e["et"] == "card":
-            ctype, frag = classify_card(html, e["tstr"], ev["player"])
+            ctype, frag = classify_card(html, e.get("tstr", ""),
+                                        ev["player"])
             ev["et"] = ctype
             print("КАРТОЧКА:", ev["player"], "->", ctype)
-        if ev["et"] in ("goal", "autogoal") and e["scoring"]:
+        if "team_id" in e and e.get("team_id") is not None:
+            ev["ours"] = (e["team_id"] == our_tid)
+        elif e.get("scoring"):
             ev["ours"] = OUR_IS_HOME == (e["scoring"] == "home")
         else:
             ev["ours"] = any(p in our_names for p in e["players"])
+        ev["score"] = e.get("score") or (page_score or [0, 0])
         events.append(ev)
+    events.sort(key=lambda e: e["minute"])
     return events
 
 
@@ -1259,18 +1397,6 @@ def load_page_bundle(match_url):
         print("Страница матча не скачалась")
         return None
     html = jina_full_html(match_url)
-    # Дамп живого блока событий: нужен один фрагмент HTML, чтобы
-    # увидеть, как выглядят иконка события (гол/карточка), бейдж
-    # команды (team_id в URL логотипа) и таймкод. По нему соберём
-    # правильный парсер лайва — вместо угадывания по маркдауну
-    if html:
-        i = html.find("match-broadcast__event-comment")
-        if i >= 0:
-            print("---- БЛОК СОБЫТИЯ ОНЛАЙНА (HTML, для отладки) ----")
-            print(html[max(0, i - 300): i + 2500])
-        else:
-            print("Блоков онлайна в HTML не найдено "
-                  "(матч не идёт или вернулась заглушка)")
     t1, t2 = parse_teams(md)
     print("Команды:", t1, "vs", t2)
     OUR_IS_HOME = OUR_KEY in t1.upper()
@@ -1315,14 +1441,16 @@ def test_mode():
     b = load_page_bundle(MATCH_URL)
     if not b:
         return
-    events = build_events(b["md"], b["html"], b["proto"], b["lineup"])
+    events = build_events(b["md"], b["html"], b["proto"], b["lineup"],
+                          b["t1"], b["t2"])
     for e in events:
         info = e["player"]
         if e.get("assist"):
             info += " (пас: " + e["assist"] + ")"
         print("СОБЫТИЕ:", e["et"], str(e["minute"]) + "'",
               info, e["score"], "| наши:", e["ours"])
-    fs = final_score_from_page(b["md"], b["t1"], b["t2"])
+    fs = final_score_from_page(b["md"], b["t1"], b["t2"]) \
+        or html_score(b["html"], b["t1"], b["t2"])
     print("Фолбэк счёта из шапки:", fs)
     if pg is not None:
         st = {"seen": [], "last_tpl": None, "last_closer": None,
@@ -1367,7 +1495,8 @@ def replay_full():
     send(started_post_text(t1, t2))
     time.sleep(2)
     # --- 5. СОБЫТИЯ (голы, карточки, автоголы, милстоуны) ---
-    events = build_events(b["md"], b["html"], b["proto"], b["lineup"])
+    events = build_events(b["md"], b["html"], b["proto"], b["lineup"],
+                          t1, t2)
     for e in events:
         info = e["player"]
         if e.get("assist"):
@@ -1381,12 +1510,13 @@ def replay_full():
     sync_stats_safe(st, match_url=MATCH_URL)
     post_events(events, st, MATCH_URL, do_send=True)
     # --- 6. МАТЧ ЗАВЕРШЁН ---
-    # Счёт: из событий. Лайв-лента ОЛЛФ счёта в строках не содержит,
-    # поэтому нулевой счёт из событий — повод заглянуть в шапку
+    # Счёт: из событий. Лайв-лента счёта в строках не содержит, поэтому
+    # нулевой или пустой счёт из событий — повод заглянуть в шапку
     # страницы (там он обновляется в реальном времени)
     sc = events[-1]["score"] if events else None
     if not sc or sc == [0, 0]:
-        fs = final_score_from_page(b["md"], t1, t2)
+        fs = final_score_from_page(b["md"], t1, t2) \
+            or html_score(b["html"], t1, t2)
         if fs:
             sc = fs
     if not sc:
@@ -1575,7 +1705,7 @@ def main():
         return
 
     # Дата подтверждена как «сегодня»: теперь качаем полный HTML —
-    # он нужен для карточек и уточнения локации
+    # он нужен для лайв-ленты, карточек и уточнения локации
     html = jina_full_html(match_url)
     if html:
         try:
@@ -1702,8 +1832,8 @@ def main():
         st["lineup"] = tk
         save_state(st)
 
-    # Сборка событий: тип, минута, счёт, наши/соперник
-    events = build_events(md, html, proto, lineup)
+    # Сборка событий: приоритет — живая лента HTML, протокол — фолбэк
+    events = build_events(md, html, proto, lineup, t1, t2)
 
     # «МАТЧ НАЧАЛСЯ»: при известном времени — ровно в старт матча
     # по шапке (окно t0..tend), даже если событий в протоколе ещё нет.
@@ -1724,8 +1854,8 @@ def main():
 
     # Итог: если время известно — после старта+75 минут;
     # если нет — не раньше, чем через 85 минут после первого события.
-    # Счёт: из событий, а если событий не было — фолбэк из шапки
-    # страницы матча (защита от ложного '0:0').
+    # Счёт: из событий, а если событий не было или счёт пустой —
+    # фолбэк из шапки страницы (защита от ложного '0:0' на лайве).
     if st.get("started") and not st.get("final"):
         if time_known:
             final_ok = now > tend
@@ -1736,8 +1866,9 @@ def main():
             final_ok = False
         if final_ok:
             st["final"] = True
-            if not events:
-                page_sc = final_score_from_page(md, t1, t2)
+            if not events or st["score"] == [0, 0]:
+                page_sc = final_score_from_page(md, t1, t2) \
+                    or html_score(html, t1, t2)
                 if page_sc:
                     st["score"] = page_sc
             save_state(st)
