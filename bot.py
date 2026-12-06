@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.44 (06.12.2026)"
+VERSION = "bot-2.45 (06.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -27,7 +27,7 @@ OUR_KEY = "ITPROVIDER"
 # Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
 # получает test_live (реплей), плановые прогоны по cron — боевой prod.
 # Значение в коде — только фолбэк для локального запуска.
-MODE = os.environ.get("BOT_MODE", "prod").strip().strip('"').lstrip("\\")
+MODE = os.environ.get("BOT_MODE", "test_log").strip().strip('"').lstrip("\\")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
 # Матч для тестовых прогонов (ChessBall — ФК Группа компаний 369)
