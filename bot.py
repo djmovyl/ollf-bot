@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.40 (24.11.2026)"
+VERSION = "bot-2.41 (06.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -65,8 +65,13 @@ LP = BS + "("
 RP = BS + ")"
 S = BS + "s"
 
-TIME_PAT = re.compile(r"(\d{1,3})'\s*(\d{2})''")
+# Время события: '4'10"', '4'10''' — минуты и секунды, любые кавычки,
+# пробелы факультативны (в лайве ОЛЛФ встречаются оба варианта)
+TIME_PAT = re.compile(r"(\d{1,3})'\s*(\d{1,2})\s*[\"″'’]{1,2}")
 SCORE_END = re.compile(r"(\d{1,2})\s*:\s*(\d{1,2})\s*$")
+# Счёт в маркдауне ОЛЛФ бывает и через двоеточие, и через дефис
+# ('1 : 1', '1 - 1', '4 - 2') — общий регэксп для обоих разделителей
+SCORE_ANY = re.compile(r"(\d{1,2})\s*[:\-–—]\s*(\d{1,2})")
 NAME = r"[А-ЯЁ][а-яё\-]+"
 NAME_RE = re.compile(NAME + r"\s+" + NAME)
 
@@ -121,6 +126,9 @@ TIME_ONLY = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 VENUE_CTX = re.compile(
     "(Манеж|Стадион|Арена|Спорткомплекс|ФОК)" + S + "+"
     + "[A-ZА-ЯЁA-Za-z0-9][^" + S + "|,;]*")
+# Площадка в строке календаря: токен сразу после времени ('19:10 Тасма')
+VENUE_AFTER_TIME = re.compile(r"\b(\d{1,2}):(\d{2})\s+([^\s|]+)")
+VENUE_STRIP = ".,;:!?()[]|«»\"'*"
 
 OUR_IS_HOME = True
 LOCATION = "уточняется"
@@ -481,6 +489,11 @@ def team_row(clean, name):
 
 
 def parse_standings(tmd, t1, t2):
+    # Сетка ещё не сформирована ('Этапы турнира не сформированы') —
+    # не тратим время на разбор и не ловим чужие таблицы из сайдбара.
+    if tmd and "не сформированы" in tmd:
+        print("Таблица: этапы турнира не сформированы — блок опускаем")
+        return {}
     clean = flatten_table_md(tmd)
     res = {}
     for team in (t1, t2):
@@ -747,8 +760,12 @@ def md_events(md):
     out, score = [], [0, 0]
     for raw in md.splitlines():
         s = raw.strip()
-        if not s.startswith("*"):
-            continue
+        # События приходят и списком ('* ...'), и таблицей ('| ... |') —
+        # снимаем ячейки и проверяем минутный формат. TIME_PAT ('4'10"')
+        # специфичен для строк событий, в боковых таблицах такого
+        # формата нет — случайных срабатываний не будет
+        if "|" in s:
+            s = s.replace("|", " ").strip()
         m = TIME_PAT.search(s)
         if not m:
             continue
@@ -765,8 +782,9 @@ def md_events(md):
         scoring = None
         ms = SCORE_END.search(s)
         if not ms:
-            # В лайве счёт может быть не в конце строки — ищем в любом месте
-            for ms in re.finditer(r"(\d{1,2})\s*:\s*(\d{1,2})", clean):
+            # Счёт может быть '1:1', '1 - 1' и не в конце строки —
+            # ищем общий регэксп по всей строке
+            for ms in SCORE_ANY.finditer(clean):
                 pass
         if ms:
             nh, na = int(ms.group(1)), int(ms.group(2))
@@ -813,6 +831,19 @@ def merge_events(md, proto):
             seen.add(key)
             evs.append(e)
     evs.sort(key=lambda e: e["minute"])
+    if not evs:
+        print("---- СЫРЫЕ СТРОКИ СОБЫТИЙ (протокол, первые 60 строк) ----")
+        src = proto or md or ""
+        idx = src.find("События")
+        zone = src[max(0, idx - 200): idx + 3000] if idx >= 0 else src[:3000]
+        shown = 0
+        for line in zone.splitlines():
+            s = line.strip()
+            if s:
+                print("|", s[:200])
+                shown += 1
+            if shown >= 60:
+                break
     return evs
 
 
@@ -841,22 +872,44 @@ def classify_card(html, tstr, player):
     return "yellow", frag
 
 
-def final_score_from_page(md):
+def final_score_from_page(md, t1=None, t2=None):
     """Фолбэк итогового счёта из шапки страницы матча (зона до
-    'События матча'). Берём последний правдоподобный счёт: каждая
-    цифра не больше 15, чтобы не принять за счёт время '20:00'."""
+    'События матча'). ОЛЛФ в маркдауне пишет счёты и '1 : 1', и
+    '1 - 1' (дефис — стандартный разделитель в таблицах и шапках),
+    поэтому принимаем оба. Счёт принимается, только если он стоит
+    МЕЖДУ полными именами обеих команд: проверка по отдельным словам
+    пропускала цифры чужого сайдбара ('Казань' в ссылках турниров,
+    названия соперника — в личных встречах). Цифры больше 15 отсекаем,
+    чтобы не принять за счёт время '20:00'."""
     if not md:
         return None
     idx = md.find("События матча")
     zone = md[:idx] if idx > 0 else md
-    best = None
-    for m in re.finditer(r"(\d{1,2})\s*:\s*(\d{1,2})", zone):
+    for m in SCORE_ANY.finditer(zone):
         a, b = int(m.group(1)), int(m.group(2))
-        if a <= 15 and b <= 15:
-            best = [a, b]
-    if best:
-        print("Счёт из шапки страницы:", best[0], ":", best[1])
-    return best
+        if a > 15 or b > 15:
+            continue
+        if t1 and t2:
+            lo = max(0, m.start() - 200)
+            hi = m.end() + 200
+            win = zone[lo:hi]
+            p1 = win.find(t1)
+            p2 = win.find(t2)
+            if p1 < 0 or p2 < 0:
+                print("Кандидат счёта отклонён (нет полного имени "
+                      "команды рядом):", a, "-", b)
+                continue
+            s_pos = m.start() - lo
+            if not ((p1 < s_pos < p2) or (p2 < s_pos < p1)):
+                print("Кандидат счёта отклонён (имена не по разные "
+                      "стороны счёта):", a, "-", b)
+                continue
+        print("Счёт из шапки страницы:", a, "-", b)
+        return [a, b]
+    if t1 and t2:
+        print("---- СЫРАЯ ЗОНА СЧЁТА (первые 1500 симв.) ----")
+        print(zone[:1500])
+    return None
 
 
 def render_post(ev):
@@ -1014,7 +1067,7 @@ def post_events(events, st, match_url, do_send=True):
                 else:
                     print("---- ПОСТ ----")
                     print(post.replace("<b>", "").replace("</b>", ""))
-            st["seen"].append(eid)
+                st["seen"].append(eid)
         # Контекст для классификатора — после поста
         if ev["et"] in ("goal", "autogoal"):
             cur = ev["score"]
@@ -1065,9 +1118,29 @@ def line_date(s, today):
     return None
 
 
+def venue_from_context(ctx, dctx):
+    """Площадка из контекста строки календаря. Приоритет: токен сразу
+    ПОСЛЕ времени в строке матча ('19:10 Тасма') — в широком контексте
+    VENUE_CTX может подхватить площадку соседнего матча. Если токена
+    после времени нет — fallback на VENUE_CTX."""
+    mtm = VENUE_AFTER_TIME.search(ctx)
+    if mtm:
+        tok = mtm.group(3).strip(VENUE_STRIP)
+        if (tok and tok.isalpha() and not tok.isdigit()
+                and tok.lower() not in CITY_WORDS):
+            return tok
+    vm = VENUE_CTX.search(dctx)
+    if vm:
+        return vm.group(0).strip()
+    return None
+
+
 def find_our_match(cal_md, today):
     """Ищем наш матч в календаре. Время и площадка — в соседних ячейках,
-    дата — в ближайшем заголовке секции выше строки матча."""
+    дата — в ближайшем заголовке секции выше строки матча.
+    В пул попадают ТОЛЬКО матчи с распознанной датой «сегодня»:
+    матч без даты (сыгранный или далёкий) раньше подставлялся как
+    «матч на сегодня» и бот застревал на нём на весь день."""
     cands = []
     lines = cal_md.splitlines()
     for i, raw in enumerate(lines):
@@ -1084,7 +1157,6 @@ def find_our_match(cal_md, today):
         ctx = " | ".join(near)
         dctx = " | ".join(wide)
         tm = re.search(r"\b(\d{1,2}):(\d{2})\b", ctx)
-        vm = VENUE_CTX.search(dctx)
         date = None
         for j in range(i, max(-1, i - 16), -1):
             date = line_date(lines[j].strip(), today)
@@ -1095,14 +1167,15 @@ def find_our_match(cal_md, today):
                       "date": date,
                       "time": (int(tm.group(1)), int(tm.group(2)))
                               if tm else None,
-                      "venue": vm.group(0).strip() if vm else None,
+                      "venue": venue_from_context(ctx, dctx),
                       "upcoming": "- : -" in ctx})
     if not cands:
         return "", None, None, None
     tk = (today.year, today.month, today.day)
-    pool = ([c for c in cands if c["date"] == tk]
-            or [c for c in cands if c["date"] is None])
+    pool = [c for c in cands if c["date"] == tk]
     if not pool:
+        print("В календаре нет нашего матча с датой «сегодня» "
+              "(кандидатов с именем:", len(cands), ")")
         return "", None, None, None
     pick = ([c for c in pool if c["upcoming"]] or pool)[0]
     print("Строка календаря:", pick["line"][:300])
@@ -1226,7 +1299,7 @@ def test_mode():
             info += " (пас: " + e["assist"] + ")"
         print("СОБЫТИЕ:", e["et"], str(e["minute"]) + "'",
               info, e["score"], "| наши:", e["ours"])
-    fs = final_score_from_page(b["md"])
+    fs = final_score_from_page(b["md"], b["t1"], b["t2"])
     print("Фолбэк счёта из шапки:", fs)
     if pg is not None:
         st = {"seen": [], "last_tpl": None, "last_closer": None,
@@ -1287,7 +1360,7 @@ def replay_full():
     # --- 6. МАТЧ ЗАВЕРШЁН ---
     sc = events[-1]["score"] if events else None
     if not sc:
-        sc = final_score_from_page(b["md"])
+        sc = final_score_from_page(b["md"], t1, t2)
     if not sc:
         print("Итоговый счёт не определён — итоговый пост пропущен")
         return
@@ -1346,6 +1419,14 @@ def main():
             save_state(st0)
             print("Наш матч не сегодня:", mdate, "— выходим")
             return
+        if mdate is None:
+            # Матч без распознанной даты в кэш НЕ пишем: он может
+            # оказаться чужим днём, и бот застрянет на нём до вечера.
+            # no_match_date тоже не ставим — на следующем прогоне
+            # календарь перепроверится
+            print("Матч найден, но дата в календаре не распознана —",
+                  match_url, "— без кэша, перепроверим на следующем прогоне")
+            return
         st0["match_url"] = match_url
         st0["match_url_date"] = tk
         if mdate:
@@ -1396,6 +1477,10 @@ def main():
                 print(traceback.format_exc())
         if page_date:
             break
+        if page_date is None and t1 and t1 in md:
+            idx = md.find(t1)
+            print("---- ОКНО ВОКРУГ НАШЕЙ КОМАНДЫ (для отладки) ----")
+            print(md[max(0, idx - 300): idx + 1200].replace("\n", " ¶ "))
         print("Шапка не распознана, попытка", attempt + 1, "из 2")
         time.sleep(5)
     if not md or not t1:
@@ -1573,7 +1658,7 @@ def main():
         if final_ok:
             st["final"] = True
             if not events:
-                page_sc = final_score_from_page(md)
+                page_sc = final_score_from_page(md, t1, t2)
                 if page_sc:
                     st["score"] = page_sc
             save_state(st)
