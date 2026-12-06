@@ -29,8 +29,8 @@ OUR_KEY = "ITPROVIDER"
 # Значение в коде — только фолбэк для локального запуска.
 MODE = os.environ.get("BOT_MODE", "prod")
 # Для совместимости со старыми проверками
-PAST_MATCH = MODE != "prod"
-MATCH_URL = "https://ollf.ru/match/5905514"
+PAST_MATCH = MODE != "test_log"
+MATCH_URL = "https://ollf.ru/match/5905648"
 START_H, START_M = 18, 0
 DURATION_MIN = 75
 # Окно состава растянуто до 20 минут до старта — при редких прогонах
