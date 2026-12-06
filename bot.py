@@ -27,11 +27,11 @@ OUR_KEY = "ITPROVIDER"
 # Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
 # получает test_live (реплей), плановые прогоны по cron — боевой prod.
 # Значение в коде — только фолбэк для локального запуска.
-MODE = os.environ.get("BOT_MODE", "test_log").strip().strip('"').lstrip("\\")
+MODE = os.environ.get("BOT_MODE", "prod").strip().strip('"').lstrip("\\")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
 # Матч для тестовых прогонов (ChessBall — ФК Группа компаний 369)
-MATCH_URL = "https://ollf.ru/match/5905518"
+MATCH_URL = "https://ollf.ru/match/5905647"
 START_H, START_M = 18, 0
 DURATION_MIN = 75
 # Окно состава растянуто до 20 минут до старта — при редких прогонах
