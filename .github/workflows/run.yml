@@ -8,7 +8,6 @@ on:
     - cron: "*/10 * * * 5,6,0"
   workflow_dispatch:         # ручной запуск для проверки (и реплея)
 
-# Не гонять два прогона параллельно, если предыдущий ещё не кончился
 concurrency:
   group: bot-run
   cancel-in-progress: false
@@ -33,27 +32,26 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: prod_state.json
-          key: bot-state-\${{ github.run_id }}
+          key: bot-state-${{ github.run_id }}
           restore-keys: |
             bot-state-
 
       - name: Run bot
         run: python bot.py
         env:
-          BOT_TOKEN: \${{ secrets.BOT_TOKEN }}
-          CHANNEL: \${{ secrets.CHANNEL }}
-          CHANNEL_2: \${{ secrets.CHANNEL_2 }}
-          TG_API_URL: \${{ secrets.TG_API_URL }}
-          TG_PROXY_SECRET: \${{ secrets.TG_PROXY_SECRET }}
-          JINA_API_KEY: \${{ secrets.JINA_API_KEY }}
-          STREAM_URL: \${{ secrets.STREAM_URL }}
-          # Ручной запуск (кнопка) -> реплей test_live,
-          # плановый прогон по cron -> боевой prod
-          BOT_MODE: \${{ github.event_name == 'workflow_dispatch' && 'test_live' || 'prod' }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL: ${{ secrets.CHANNEL }}
+          CHANNEL_2: ${{ secrets.CHANNEL_2 }}
+          TG_API_URL: ${{ secrets.TG_API_URL }}
+          TG_PROXY_SECRET: ${{ secrets.TG_PROXY_SECRET }}
+          JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          STREAM_URL: ${{ secrets.STREAM_URL }}
+          # Ручной запуск -> реплей test_live, cron -> боевой prod
+          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_live' || 'prod' }}
 
       - name: Save bot state
         if: always()
         uses: actions/cache/save@v4
         with:
           path: prod_state.json
-          key: bot-state-\${{ github.run_id }}
+          key: bot-state-${{ github.run_id }}
