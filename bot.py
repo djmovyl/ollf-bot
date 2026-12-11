@@ -1347,10 +1347,13 @@ def find_our_match(cal_md, today):
         dctx = " | ".join(wide)
         tm = re.search(r"\b(\d{1,2}):(\d{2})\b", ctx)
         date = None
-        for j in range(i, max(-1, i - 16), -1):
+        for j in range(i, max(-1, i - 30), -1):
             date = line_date(lines[j].strip(), today)
             if date:
                 break
+        print("Кандидат календаря:", s[:120], "| дата:", date,
+              "| время:", tm.group(0) if tm else None,
+              "| будущий:", "- : -" in ctx)
         cands.append({"url": "https://ollf.ru/match/" + m.group(1),
                       "line": s, "context": ctx,
                       "date": date,
@@ -1364,14 +1367,20 @@ def find_our_match(cal_md, today):
     today_pool = [c for c in cands if c["date"] == tk]
     if today_pool:
         pick = ([c for c in today_pool if c["upcoming"]] or today_pool)[0]
-    else:
+   else:
         future = sorted([c for c in cands if c["date"] and c["date"] > tk],
                         key=lambda c: c["date"])
         if not future:
-            print("В календаре нет нашего матча ни на сегодня, "
-                  "ни в будущем (кандидатов с именем:", len(cands), ")")
-            return "", None, None, None
-        pick = future[0]
+            # Фолбэк: будущий матч без распознанной даты — берём первый
+            # со счётом «- : -» (календарь идёт по возрастанию дат)
+            upcoming_nodate = [c for c in cands if c["upcoming"]]
+            if not upcoming_nodate:
+                print("В календаре нет нашего матча ни на сегодня, "
+                      "ни в будущем (кандидатов с именем:", len(cands), ")")
+                return "", None, None, None
+            pick = upcoming_nodate[0]
+        else:
+            pick = future[0]
     print("Строка календаря:", pick["line"][:300])
     print("Контекст строки:", pick["context"][:400])
     print("Дата из календаря:", pick["date"],
@@ -1574,7 +1583,7 @@ def replay_full():
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
 
 
-def clear_match_cache(st0):
+def clear_match_cache(st0.pop("no_match_ts", None)):
     """Убрать матч из состояния (сыгран или без даты)."""
     st0.pop("match_url", None)
     st0.pop("match_url_date", None)
@@ -1657,12 +1666,8 @@ def main():
             print("Наш матч на сегодня не найден — выходим")
             return
         if mdate is None:
-            # Матч без распознанной даты в кэш НЕ пишем: он может
-            # оказаться чужим днём. no_match_date тоже не ставим —
-            # на следующем прогоне календарь перепроверится
             print("Матч найден, но дата в календаре не распознана —",
-                  match_url, "— без кэша, перепроверим на следующем прогоне")
-            return
+                  match_url, "— дата будет проверена по странице матча"
         if mdate != tk_tuple:
             # Будущий матч: кэшируем и молчим до дня игры
             st0["match_url"] = match_url
@@ -1746,7 +1751,16 @@ def main():
         print("Дату матча определить не удалось — выходим без постов")
         return
     if eff_date != (now.year, now.month, now.day):
-        print("Наш матч не сегодня:", eff_date, "— выходим")
+        print("Наш матч не сегодня:", eff_date, "— кэшируем и ждём")
+        st0["match_url"] = match_url
+        st0["match_url_date"] = tk
+        st0["match_mdate"] = list(eff_date)
+        if page_time:
+            st0["match_time"] = list(page_time)
+        if cal_venue:
+            st0["match_venue"] = cal_venue
+        st0.pop("no_match_date", None)
+        save_state(st0)
         return
 
     # Дата подтверждена как «сегодня»: теперь качаем полный HTML —
