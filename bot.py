@@ -1367,7 +1367,7 @@ def find_our_match(cal_md, today):
     today_pool = [c for c in cands if c["date"] == tk]
     if today_pool:
         pick = ([c for c in today_pool if c["upcoming"]] or today_pool)[0]
-   else:
+    else:
         future = sorted([c for c in cands if c["date"] and c["date"] > tk],
                         key=lambda c: c["date"])
         if not future:
@@ -1583,7 +1583,7 @@ def replay_full():
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
 
 
-def clear_match_cache(st0.pop("no_match_ts", None)):
+def clear_match_cache(st0):
     """Убрать матч из состояния (сыгран или без даты)."""
     st0.pop("match_url", None)
     st0.pop("match_url_date", None)
@@ -1591,6 +1591,7 @@ def clear_match_cache(st0.pop("no_match_ts", None)):
     st0.pop("match_time", None)
     st0.pop("match_venue", None)
     st0.pop("no_match_date", None)
+    st0.pop("no_match_ts", None)
 
 
 def main():
@@ -1612,7 +1613,8 @@ def main():
     #   кэш с датой в будущем  -> печатаем матч и ждём день игры;
     #   кэш с датой «сегодня»  -> работаем матч-день;
     #   кэш без даты           -> ненадёжен, перепроверяем календарь.
-    # Календарь при поиске качаем не чаще раза в день (no_match_date).
+    # Календарь при поиске качаем не чаще раза в 2 часа (no_match_ts):
+    # матч, добавленный на сайте днём, не потеряется до полуночи.
     st0 = load_state()
     match_url = ""
     mdate = mtime = cal_venue = None
@@ -1652,8 +1654,11 @@ def main():
             clear_match_cache(st0)
             save_state(st0)
     elif st0.get("no_match_date") == tk:
-        print("Матч на сегодня не найден ранее (кэш) — выходим")
-        return
+        ts = st0.get("no_match_ts", 0)
+        if time.time() - ts < 7200:
+            print("Матч на сегодня не найден ранее (кэш) — выходим")
+            return
+        print("С прошлой проверки календаря больше 2 часов — перепроверяем")
     if not match_url:
         cal = jina(CALENDAR_URL, must_contain=OUR_KEY)
         if not cal:
@@ -1662,13 +1667,17 @@ def main():
         match_url, mdate, mtime, cal_venue = find_our_match(cal, now.date())
         if not match_url:
             st0["no_match_date"] = tk
+            st0["no_match_ts"] = time.time()
             save_state(st0)
             print("Наш матч на сегодня не найден — выходим")
+            print("---- СЫРОЙ КАЛЕНДАРЬ (первые 3000 симв.) ----")
+            print(cal[:3000])
             return
         if mdate is None:
+            # Даты нет в кэше — проверим её по странице матча ниже
             print("Матч найден, но дата в календаре не распознана —",
-                  match_url, "— дата будет проверена по странице матча"
-        if mdate != tk_tuple:
+                  match_url, "— дата будет проверена по странице матча")
+        elif mdate != tk_tuple:
             # Будущий матч: кэшируем и молчим до дня игры
             st0["match_url"] = match_url
             st0["match_url_date"] = tk
@@ -1686,15 +1695,16 @@ def main():
                   "| площадка:", cal_venue or "уточняется",
                   "— ждём день игры")
             return
-        st0["match_url"] = match_url
-        st0["match_url_date"] = tk
-        st0["match_mdate"] = list(mdate)
-        if mtime:
-            st0["match_time"] = list(mtime)
-        if cal_venue:
-            st0["match_venue"] = cal_venue
-        st0.pop("no_match_date", None)
-        save_state(st0)
+        else:
+            st0["match_url"] = match_url
+            st0["match_url_date"] = tk
+            st0["match_mdate"] = list(mdate)
+            if mtime:
+                st0["match_time"] = list(mtime)
+            if cal_venue:
+                st0["match_venue"] = cal_venue
+            st0.pop("no_match_date", None)
+            save_state(st0)
     # Страница матча: до двух попыток — источник иногда отдаёт
     # урезанную версию без шапки, тогда дата не распознаётся.
     # Полный HTML на этом этапе НЕ качаем: он нужен только для
