@@ -31,7 +31,7 @@ MODE = os.environ.get("BOT_MODE", "test_log").strip().strip('"').lstrip("\\")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
 # Матч для тестовых прогонов (ChessBall — ФК Группа компаний 369)
-MATCH_URL = "https://ollf.ru/match/5905647"
+MATCH_URL = "https://ollf.ru/match/5905529"
 START_H, START_M = 18, 0
 DURATION_MIN = 75
 # Окно состава растянуто до 20 минут до старта — при редких прогонах
