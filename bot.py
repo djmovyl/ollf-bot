@@ -135,7 +135,7 @@ CITY_WORDS = ("нижнекамск", "казань", "альметьевск", 
 # Шапка матч-дня: '15 ноября / воскресенье / 20:00'.
 # Разделитель нежадный и без двоеточия — не съедает цифру из времени
 DT_LINE = re.compile(
-    r"(\d{1,2})\s+(" + MONTH_RE + r")[^:\n]{0,30}?(\d{1,2}):(\d{2})",
+    r"(\d{1,2})\s+(" + MONTH_RE + r")[^:]{0,30}?(\d{1,2}):(\d{2})",
     re.I)
 # Числовой фолбэк: '22.11.2026' и рядом '18:00'
 NUM_DATE = re.compile(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b")
@@ -1805,10 +1805,13 @@ def main():
     proto = jina(match_url + "?active=protocol")
     lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
 
-    st = load_state()
+   st = load_state()
     if st.get("match_date") != tk:
-        # Ежедневный сброс: сезонную статистику сохраняем
+        # Ежедневный сброс: статистику и кэш матча сохраняем
         old = {k: st[k] for k in STATS_KEYS if k in st}
+        old.update({k: st[k] for k in ("match_url", "match_url_date",
+                                       "match_mdate", "match_time",
+                                       "match_venue") if k in st})
         st = {"seen": [], "started": False, "final": False,
               "score": [0, 0], "match_date": tk}
         st.update(old)
