@@ -350,7 +350,7 @@ def init_path_pref():
     """Восстановить порядок путей загрузки из состояния прошлого прогона."""
     global PATH_PREF
     try:
-        st = load_state()
+        
         p = st.get("fetch_path")
         if p and set(p) == set(PATH_PREF):
             PATH_PREF = list(p)
@@ -368,7 +368,7 @@ def remember_path(name):
     PATH_PREF.insert(0, name)
     print("Порядок загрузки теперь:", " -> ".join(PATH_PREF))
     try:
-        st = load_state()
+        
         st["fetch_path"] = list(PATH_PREF)
         save_state(st)
     except Exception:
@@ -1805,7 +1805,7 @@ def main():
     proto = jina(match_url + "?active=protocol")
     lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
 
-st = load_state()
+    st = load_state()
     if st.get("match_date") != tk:
         # Ежедневный сброс: статистику и кэш матча сохраняем
         old = {k: st[k] for k in STATS_KEYS if k in st}
