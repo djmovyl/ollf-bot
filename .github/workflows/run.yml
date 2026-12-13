@@ -47,7 +47,7 @@ jobs:
           JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
           # Ручной запуск -> реплей test_live, cron -> боевой prod
-          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_live' || 'prod' }}
+          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_log' || 'prod' }}
 
       - name: Save bot state
         if: always()
