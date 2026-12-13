@@ -1805,7 +1805,7 @@ def main():
     proto = jina(match_url + "?active=protocol")
     lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
 
-   st = load_state()
+st = load_state()
     if st.get("match_date") != tk:
         # Ежедневный сброс: статистику и кэш матча сохраняем
         old = {k: st[k] for k in STATS_KEYS if k in st}
