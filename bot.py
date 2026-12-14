@@ -1922,15 +1922,13 @@ def main():
     # перечитывает страницы матча и постит новые события. Параллельные
     # крон-прогоны стоят в очереди (concurrency group) и после
     # завершения цикла увидят final=True и выйдут без дублей.
-    if not win:
-        return
     loop_deadline = now + timedelta(minutes=LIVE_LOOP_LIMIT_MIN)
     while True:
         now = datetime.now(MSK)
         print("Живой цикл: итерация,", now.strftime("%H:%M"))
 
         # Состав: перечитываем протокол — списки появляются не сразу
-        if st.get("lineup") != tk:
+        if win and st.get("lineup") != tk:
             nlineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
             if nlineup:
                 lineup = nlineup
@@ -2032,6 +2030,9 @@ def main():
                   "минут — остаток доберут крон-прогоны")
             return
 
+        # Вне окна матч-дня — выходим, крон вернётся через 10 минут
+        if not win:
+            return
         # Пауза минуту и перечитываем страницы матча
         time.sleep(LIVE_POLL_SEC)
         nmd = jina(match_url, must_contain="teams/application")
