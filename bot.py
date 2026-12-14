@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.49 (15.12.2026)"
+VERSION = "bot-2.50 (15.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1603,6 +1603,7 @@ def clear_match_cache(st0):
     st0.pop("match_venue", None)
     st0.pop("no_match_date", None)
     st0.pop("no_match_ts", None)
+    st0.pop("match_pending_ts", None)
 
 
 def main():
@@ -1661,7 +1662,15 @@ def main():
                   else "уточняется",
                   "| площадка:", cal_venue or "уточняется")
         else:
-            # Кэш без даты — ненадёжен: чистим и перепроверяем календарь
+            # Кэш без даты — матч ещё не назначен на сайте («Не задано»).
+            # Не гоняем календарь и страницы каждые 10 минут: ждём
+            # до 2 часов, потом перепроверяем — дата могла появиться.
+            ts = st0.get("match_pending_ts", 0)
+            if ts and time.time() - ts < 7200:
+                print("Матч в кэше без даты — на сайте он ещё не назначен,"
+                      " перепроверим через",
+                      format((7200 - (time.time() - ts)) / 60, ".0f"), "минут")
+                return
             print("Матч в кэше без даты — перепроверяем календарь")
             clear_match_cache(st0)
             save_state(st0)
@@ -1716,6 +1725,7 @@ def main():
             if cal_venue:
                 st0["match_venue"] = cal_venue
             st0.pop("no_match_date", None)
+            st0.pop("match_pending_ts", None)
             save_state(st0)
     # Страница матча: до двух попыток — источник иногда отдаёт
     # урезанную версию без шапки, тогда дата не распознаётся.
@@ -1771,6 +1781,13 @@ def main():
     eff_date = mdate or page_date
     if eff_date is None:
         print("Дату матча определить не удалось — выходим без постов")
+        # Матч есть, но дата ещё не назначена: запоминаем, чтобы не
+        # качать календарь и страницы каждые 10 минут. Дата появится —
+        # перепроверка произойдёт не позже чем через 2 часа.
+        st0["match_url"] = match_url
+        st0["match_url_date"] = tk
+        st0["match_pending_ts"] = time.time()
+        save_state(st0)
         return
     if eff_date != (now.year, now.month, now.day):
         print("Наш матч не сегодня:", eff_date, "— кэшируем и ждём")
@@ -1782,6 +1799,7 @@ def main():
         if cal_venue:
             st0["match_venue"] = cal_venue
         st0.pop("no_match_date", None)
+        st0.pop("match_pending_ts", None)
         save_state(st0)
         return
 
