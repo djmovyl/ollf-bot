@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.50 (15.12.2026)"
+VERSION = "bot-2.51 (15.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1698,6 +1698,17 @@ def main():
             # Даты нет в кэше — проверим её по странице матча ниже
             print("Матч найден, но дата в календаре не распознана —",
                   match_url, "— дата будет проверена по странице матча")
+        elif mdate < tk_tuple:
+            # Матч датирован прошлым, но не сыгран ('- : -') — вероятен
+            # перенос: дату не кэшируем, ждём появления новой на сайте
+            st0["match_url"] = match_url
+            st0["match_url_date"] = tk
+            st0["match_pending_ts"] = time.time()
+            st0.pop("no_match_date", None)
+            save_state(st0)
+            print("Матч с прошедшей датой не сыгран:", match_url, mdate,
+                  "— вероятно перенос, перепроверяем через 2 часа")
+            return
         elif mdate != tk_tuple:
             # Будущий матч: кэшируем и молчим до дня игры
             st0["match_url"] = match_url
