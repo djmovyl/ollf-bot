@@ -1605,6 +1605,7 @@ def main():
           else "напрямую (TG_API_URL не задан!)")
     print("Ключ Jina:", "задан (страховой режим активен)"
           if JINA_KEY else "не задан — только анонимный Jina")
+    init_path_pref()
     now = datetime.now(MSK)
     tk = now.strftime("%Y-%m-%d")
     tk_tuple = (now.year, now.month, now.day)
