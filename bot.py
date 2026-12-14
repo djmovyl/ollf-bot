@@ -83,9 +83,9 @@ PAT_LINK = re.compile(
     LB + "([^" + RB + "]*)" + RB + LP + "[^" + RP + "]*" + RP)
 PAT_P = re.compile(
     r"\*\s+(\d{1,2})\s+" + LB + r"\s*"
-    + "(" + NAME + r")\s+(" + NAME + r")\s*"
-    + "(" + LP + "К" + RP + "|ВР)?"
-    + RB + LP + r"\s*https://ollf\.ru/player/", re.I)
+    + "(" + NAME + r")\s+(" + NAME + r")"
+    + r"([^" + RB + "]*)" + RB + LP
+    + r"\s*https://ollf\.ru/player/", re.I)
 PAT_TEAM = re.compile(
     LB + r"([^" + LB + RB + "!]+?)" + RB + LP
     + r"https://ollf\.ru/tournament/\d+/teams/application\?team_id=\d+",
