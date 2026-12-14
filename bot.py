@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.48 (15.12.2026)"
+VERSION = "bot-2.48b (15.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1180,7 +1180,10 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
                 score[0 if OUR_IS_HOME else 1] += 1
             else:
                 score[1 if OUR_IS_HOME else 0] += 1
-        ev["score"] = page_score[:] if page_score else score[:]
+        if e.get("score") and e["score"] != [0, 0]:
+            ev["score"] = list(e["score"])
+        else:
+            ev["score"] = page_score[:] if page_score else score[:]
         events.append(ev)
     events.sort(key=lambda e: e["minute"])
     return events
