@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.47 (15.12.2026)"
+VERSION = "bot-2.48 (15.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -68,7 +68,7 @@ S = BS + "s"
 
 # Время события: '4'10"', '4'10''' — минуты и секунды, любые кавычки,
 # пробелы факультативны (в лайве ОЛЛФ встречаются оба варианта)
-TIME_PAT = re.compile(r"(\d{1,3})'\s*(\d{1,2})\s*[\"″'’]{1,2}")
+TIME_PAT = re.compile(r"(\d{1,3})'(?:\s*(\d{1,2})\s*[\"″'’]{1,2})?")
 SCORE_END = re.compile(r"(\d{1,2})\s*:\s*(\d{1,2})\s*$")
 # Счёт в маркдауне ОЛЛФ бывает и через двоеточие, и через дефис
 # ('1 : 1', '1 - 1', '4 - 2') — общий регэксп для обоих разделителей
@@ -808,7 +808,8 @@ def md_events(md):
         m = TIME_PAT.search(s)
         if not m:
             continue
-        minute = int(m.group(1)) + (1 if int(m.group(2)) > 0 else 0)
+        sec = int(m.group(2)) if m.group(2) else 0
+        minute = int(m.group(1)) + (1 if sec > 0 else 0)
         tstr = m.group(0)
         # Убираем картинки: в лайв-протоколе имена идут простым текстом
         clean = IMG_MD.sub(" ", s)
