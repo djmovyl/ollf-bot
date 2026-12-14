@@ -6,7 +6,7 @@ on:
     # Дни недели: 5=пятница, 6=суббота, 0=воскресенье.
     # Cron считается по UTC: покрытие = МСК пт 03:00 — МСК пн 03:00.
     - cron: "*/10 * * * 5,6,0"
-  workflow_dispatch:         # ручной запуск для проверки (без публикации)
+  workflow_dispatch:         # ручной запуск: реплей матч-дня в лог (без публикации)
 
 concurrency:
   group: bot-run
@@ -39,15 +39,17 @@ jobs:
       - name: Run bot
         run: python bot.py
         env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          CHANNEL: ${{ secrets.CHANNEL }}
-          CHANNEL_2: ${{ secrets.CHANNEL_2 }}
+          # Ручной запуск: режим test_live (реплей), но токен и адреса
+          # каналов пустые — посты напечатаются в лог и никуда не уйдут.
+          # Плановый запуск по cron: боевой prod с реальной публикацией.
+          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_live' || 'prod' }}
+          BOT_TOKEN: ${{ github.event_name == 'workflow_dispatch' && '' || secrets.BOT_TOKEN }}
+          CHANNEL: ${{ github.event_name == 'workflow_dispatch' && '' || secrets.CHANNEL }}
+          CHANNEL_2: ${{ github.event_name == 'workflow_dispatch' && '' || secrets.CHANNEL_2 }}
           TG_API_URL: ${{ secrets.TG_API_URL }}
           TG_PROXY_SECRET: ${{ secrets.TG_PROXY_SECRET }}
           JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
-          # Ручной запуск -> тест без публикации, cron -> боевой prod
-          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_log' || 'prod' }}
 
       - name: Save bot state
         if: always()
