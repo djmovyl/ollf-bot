@@ -1928,6 +1928,12 @@ def main():
     # если нет — не раньше, чем через 85 минут после первого события.
     # Счёт: из событий, а если событий не было или счёт пустой —
     # фолбэк из шапки страницы (защита от ложного '0:0' на лайве).
+    # Двухпрогонное подтверждение: лента ОЛЛФ иногда дозаписывается
+    # с лагом (матч 13.12 закрылся 4:4, а финал с 4:2 и «ПОБЕДА!»
+    # ушёл в 15:29). Первый прогон после конца игрового времени
+    # запоминает счёт-кандидат; финал уходит, когда счёт на следующем
+    # прогоне совпал с кандидатом, либо не позднее чем через 60 минут
+    # после первого кандидата — страховка от вечного ожидания.
     if st.get("started") and not st.get("final"):
         if time_known:
             final_ok = now > tend
@@ -1937,12 +1943,38 @@ def main():
         else:
             final_ok = False
         if final_ok:
-            st["final"] = True
-            if not events or st["score"] == [0, 0]:
+            cur = list(events[-1]["score"]) if events else None
+            if not cur or cur == [0, 0]:
                 page_sc = final_score_from_page(md, t1, t2) \
                     or html_score(html, t1, t2)
                 if page_sc:
-                    st["score"] = page_sc
+                    cur = list(page_sc)
+            if not cur:
+                print("Финал отложен: счёт не определён — попробуем"
+                      " на следующем прогоне")
+                return
+            pend = st.get("final_pending_score")
+            pend_ts = st.get("final_pending_ts", 0)
+            if pend and cur == pend:
+                print("Финал подтверждён: счёт стабилен между прогонами —", cur)
+            elif pend and time.time() - pend_ts > 3600:
+                print("Финал по тайм-ауту (60 мин) — берём последний счёт:", cur)
+            else:
+                if pend:
+                    print("Счёт изменился:", pend, "->", cur,
+                          "— финал отложен до следующего прогона")
+                else:
+                    print("Финал отложен на один прогон (кандидат счёта:",
+                          str(cur) + ")")
+                st["final_pending_score"] = list(cur)
+                if not pend_ts:
+                    st["final_pending_ts"] = time.time()
+                save_state(st)
+                return
+            st["final"] = True
+            st["score"] = list(cur)
+            st.pop("final_pending_score", None)
+            st.pop("final_pending_ts", None)
             save_state(st)
             sc = st["score"]
             our_team = t1 if OUR_IS_HOME else t2
