@@ -350,8 +350,8 @@ def init_path_pref():
     """Восстановить порядок путей загрузки из состояния прошлого прогона."""
     global PATH_PREF
     try:
-        
-        p = st.get("fetch_path")
+        s = load_state()
+        p = s.get("fetch_path")
         if p and set(p) == set(PATH_PREF):
             PATH_PREF = list(p)
             print("Порядок загрузки из состояния:", " -> ".join(PATH_PREF))
@@ -368,9 +368,9 @@ def remember_path(name):
     PATH_PREF.insert(0, name)
     print("Порядок загрузки теперь:", " -> ".join(PATH_PREF))
     try:
-        
-        st["fetch_path"] = list(PATH_PREF)
-        save_state(st)
+        s = load_state()
+        s["fetch_path"] = list(PATH_PREF)
+        save_state(s)
     except Exception:
         pass
 
@@ -1811,7 +1811,7 @@ def main():
         old = {k: st[k] for k in STATS_KEYS if k in st}
         old.update({k: st[k] for k in ("match_url", "match_url_date",
                                        "match_mdate", "match_time",
-                                       "match_venue") if k in st})
+                                       "match_venue", "fetch_path") if k in st})
         st = {"seen": [], "started": False, "final": False,
               "score": [0, 0], "match_date": tk}
         st.update(old)
