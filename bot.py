@@ -786,10 +786,10 @@ def send_lineup(players):
     lines = []
     for num, name, mark in players:
         s = "№" + str(num) + " <b>" + esc(name) + "</b>"
-        if mark == "ВР":
+        if "ВР" in mark.upper():
             s += " 🧤"
-        elif "К" in mark:
-            s += " 🅺"
+        if re.search(r"\(\s*К\s*\)", mark, re.I):
+            s += " (К)"
         lines.append(s)
     send("📋 <b>НАШ СОСТАВ НА СЕГОДНЯШНЮЮ ИГРУ</b>\n\n"
          + "\n".join(lines) + "\n\nВ бой, ITPROVIDER! 💪")
