@@ -1,7 +1,7 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.48b (15.12.2026)"
+VERSION = "bot-2.49 (15.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -25,7 +25,7 @@ OUR_KEY = "ITPROVIDER"
 #                  все посты (анонс, напоминание, состав, старт,
 #                  события, итог) реально уходят в канал
 # Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
-# получает test_live (реплей), плановые прогоны по cron — боевой prod.
+# получает test_log (тихий тест), плановые прогоны по cron — prod.
 # Значение в коде — только фолбэк для локального запуска.
 MODE = os.environ.get("BOT_MODE", "test_log").strip().strip('"').lstrip("\\")
 # Для совместимости со старыми проверками
@@ -37,6 +37,13 @@ DURATION_MIN = 75
 # Окно состава растянуто до 20 минут до старта — при редких прогонах
 # планировщика не проскочим мимо
 LINEUP_CHECK_BEFORE = 20
+# Живой цикл: во время матч-дня бот не выходит из прогона и
+# перечитывает страницу матча раз в минуту — события уходят в канал
+# с лагом до минуты вместо 10 минут крона
+LIVE_POLL_SEC = 60
+# Страховка: если матч начался, крутимся не дольше 150 минут —
+# дальше остаток матч-дня доберут крон-прогоны
+LIVE_LOOP_LIMIT_MIN = 150
 VK_TRANSLATION = "https://vkvideo.ru/@club154907309/all"
 # Ссылка на трансляцию: берём из секрета STREAM_URL, если задан,
 # иначе — запасная ссылка на канал VK
@@ -1909,84 +1916,131 @@ def main():
         st["lineup"] = tk
         save_state(st)
 
-    # Сборка событий: приоритет — живая лента HTML, протокол — фолбэк
-    events = build_events(md, html, proto, lineup, t1, t2)
+    # Живой цикл матч-дня: до окна матча выходим как раньше —
+    # крон вернётся через 10 минут. С момента T-20 (или 11:00 при
+    # неизвестном времени) бот не выходит из прогона: раз в минуту
+    # перечитывает страницы матча и постит новые события. Параллельные
+    # крон-прогоны стоят в очереди (concurrency group) и после
+    # завершения цикла увидят final=True и выйдут без дублей.
+    if not win:
+        return
+    loop_deadline = now + timedelta(minutes=LIVE_LOOP_LIMIT_MIN)
+    while True:
+        now = datetime.now(MSK)
+        print("Живой цикл: итерация,", now.strftime("%H:%M"))
 
-    # «МАТЧ НАЧАЛСЯ»: при известном времени — ровно в старт матча
-    # по шапке (окно t0..tend), даже если событий в протоколе ещё нет.
-    # Если время неизвестно — по первому событию, как раньше.
-    start_ok = (t0 <= now < tend) if time_known else bool(events)
-    if start_ok and st.get("started") != tk:
-        st["started"] = tk
-        if events and not st.get("first_ts"):
-            st["first_ts"] = time.time()
-        save_state(st)
-        send(started_post_text(t1, t2))
-
-    # Публикация: постген с фолбэком в единый фолбэк-формат
-    post_events(events, st, match_url)
-    if events:
-        st["score"] = events[-1]["score"]
-    save_state(st)
-
-    # Итог: если время известно — после старта+75 минут;
-    # если нет — не раньше, чем через 85 минут после первого события.
-    # Счёт: из событий, а если событий не было или счёт пустой —
-    # фолбэк из шапки страницы (защита от ложного '0:0' на лайве).
-    # Двухпрогонное подтверждение: лента ОЛЛФ иногда дозаписывается
-    # с лагом (матч 13.12 закрылся 4:4, а финал с 4:2 и «ПОБЕДА!»
-    # ушёл в 15:29). Первый прогон после конца игрового времени
-    # запоминает счёт-кандидат; финал уходит, когда счёт на следующем
-    # прогоне совпал с кандидатом, либо не позднее чем через 60 минут
-    # после первого кандидата — страховка от вечного ожидания.
-    if st.get("started") and not st.get("final"):
-        if time_known:
-            final_ok = now > tend
-        elif st.get("first_ts"):
-            final_ok = (time.time() - st["first_ts"]
-                        > (DURATION_MIN + 10) * 60)
-        else:
-            final_ok = False
-        if final_ok:
-            cur = list(events[-1]["score"]) if events else None
-            if not cur or cur == [0, 0]:
-                page_sc = final_score_from_page(md, t1, t2) \
-                    or html_score(html, t1, t2)
-                if page_sc:
-                    cur = list(page_sc)
-            if not cur:
-                print("Финал отложен: счёт не определён — попробуем"
-                      " на следующем прогоне")
-                return
-            pend = st.get("final_pending_score")
-            pend_ts = st.get("final_pending_ts", 0)
-            if pend and cur == pend:
-                print("Финал подтверждён: счёт стабилен между прогонами —", cur)
-            elif pend and time.time() - pend_ts > 3600:
-                print("Финал по тайм-ауту (60 мин) — берём последний счёт:", cur)
-            else:
-                if pend:
-                    print("Счёт изменился:", pend, "->", cur,
-                          "— финал отложен до следующего прогона")
-                else:
-                    print("Финал отложен на один прогон (кандидат счёта:",
-                          str(cur) + ")")
-                st["final_pending_score"] = list(cur)
-                if not pend_ts:
-                    st["final_pending_ts"] = time.time()
-                save_state(st)
-                return
-            st["final"] = True
-            st["score"] = list(cur)
-            st.pop("final_pending_score", None)
-            st.pop("final_pending_ts", None)
+        # Состав: перечитываем протокол — списки появляются не сразу
+        if st.get("lineup") != tk:
+            nlineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
+            if nlineup:
+                lineup = nlineup
+                print("СОСТАВ — найдено", len(lineup), "игроков")
+        if st.get("lineup") != tk and lineup:
+            send_lineup(lineup)
+            st["lineup"] = tk
             save_state(st)
-            sc = st["score"]
-            our_team = t1 if OUR_IS_HOME else t2
-            opp_team = t2 if our_team == t1 else t1
-            send(final_post_text(sc, our_team, opp_team))
-            # Финальный синк: страница заявки уже включает сыгранный матч
-            sync_stats_safe(st, force=True, match_url=match_url)
+
+        # Сборка событий: приоритет — живая лента HTML, протокол — фолбэк
+        events = build_events(md, html, proto, lineup, t1, t2)
+
+        # «МАТЧ НАЧАЛСЯ»: при известном времени — ровно в старт матча
+        # по шапке (окно t0..tend), даже если событий в протоколе ещё нет.
+        # Если время неизвестно — по первому событию, как раньше.
+        start_ok = (t0 <= now < tend) if time_known else bool(events)
+        if start_ok and st.get("started") != tk:
+            st["started"] = tk
+            if events and not st.get("first_ts"):
+                st["first_ts"] = time.time()
+            save_state(st)
+            send(started_post_text(t1, t2))
+
+        # Публикация: постген с фолбэком в единый фолбэк-формат
+        post_events(events, st, match_url)
+        if events:
+            st["score"] = events[-1]["score"]
+        save_state(st)
+
+        if st.get("final"):
+            return
+
+        # Итог: если время известно — после старта+75 минут;
+        # если нет — не раньше, чем через 85 минут после первого события.
+        # Счёт: из событий, а если событий не было или счёт пустой —
+        # фолбэк из шапки страницы (защита от ложного '0:0' на лайве).
+        # Двухитерационное подтверждение: лента ОЛЛФ иногда дозаписывается
+        # с лагом. Первая итерация после конца игрового времени
+        # запоминает счёт-кандидат; финал уходит, когда счёт на следующей
+        # итерации (через минуту) совпал с кандидатом, либо не позднее
+        # чем через 60 минут после первого кандидата.
+        if st.get("started"):
+            if time_known:
+                final_ok = now > tend
+            elif st.get("first_ts"):
+                final_ok = (time.time() - st["first_ts"]
+                            > (DURATION_MIN + 10) * 60)
+            else:
+                final_ok = False
+            if final_ok:
+                cur = list(events[-1]["score"]) if events else None
+                if not cur or cur == [0, 0]:
+                    page_sc = final_score_from_page(md, t1, t2) \
+                        or html_score(html, t1, t2)
+                    if page_sc:
+                        cur = list(page_sc)
+                if cur:
+                    pend = st.get("final_pending_score")
+                    pend_ts = st.get("final_pending_ts", 0)
+                    if pend and cur == pend:
+                        print("Финал подтверждён: счёт стабилен —", cur)
+                    elif pend and time.time() - pend_ts > 3600:
+                        print("Финал по тайм-ауту (60 мин) — берём счёт:",
+                              cur)
+                    else:
+                        if pend:
+                            print("Счёт изменился:", pend, "->", cur,
+                                  "— финал отложен до следующей минуты")
+                        else:
+                            print("Финал отложен (кандидат счёта:",
+                                  str(cur) + ")")
+                        st["final_pending_score"] = list(cur)
+                        if not pend_ts:
+                            st["final_pending_ts"] = time.time()
+                        save_state(st)
+                        cur = None
+                    if cur:
+                        st["final"] = True
+                        st["score"] = list(cur)
+                        st.pop("final_pending_score", None)
+                        st.pop("final_pending_ts", None)
+                        save_state(st)
+                        sc = st["score"]
+                        our_team = t1 if OUR_IS_HOME else t2
+                        opp_team = t2 if our_team == t1 else t1
+                        send(final_post_text(sc, our_team, opp_team))
+                        # Финальный синк: заявка уже включает сыгранный матч
+                        sync_stats_safe(st, force=True, match_url=match_url)
+                        return
+                else:
+                    print("Финал отложен: счёт не определён — ждём минуту")
+
+        # Страховки цикла: не крутимся вечно
+        if now > end_of_day:
+            print("День кончился без финала — выходим из живого цикла")
+            return
+        if st.get("started") and now > loop_deadline:
+            print("Живой цикл исчерпал", LIVE_LOOP_LIMIT_MIN,
+                  "минут — остаток доберут крон-прогоны")
+            return
+
+        # Пауза минуту и перечитываем страницы матча
+        time.sleep(LIVE_POLL_SEC)
+        nmd = jina(match_url, must_contain="teams/application")
+        if nmd:
+            md = nmd
+        nhtml = jina_full_html(match_url)
+        if nhtml:
+            html = nhtml
+        proto = jina(match_url + "?active=protocol")
 
 
 if __name__ == "__main__":
