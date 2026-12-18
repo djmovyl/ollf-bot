@@ -20,7 +20,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.14 (18.12.2026)"
+VERSION = "opponent-1.17 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
@@ -69,6 +69,26 @@ def save_numbers(d):
 def num_str(x):
     """Число с русской десятичной запятой: 3.2 -> '3,2'."""
     return format(x, ".1f").replace(".", ",")
+
+
+def h2h_year_of(md):
+    """Год матча со страницы матча: текстовая дата ('27 июля 2025',
+    '27 июл. 2025') или числовая ('27.07.2025', '2025-07-27').
+    None — год не найден (тогда сработает запасная эвристика)."""
+    if not md:
+        return None
+    m = re.search(
+        r"\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
+        r"|окт|нояб|дек)[а-яё]*\.?,?\s+(20\d{2})\b", md, re.I)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\b\d{1,2}\.\d{1,2}\.(20\d{2})\b", md)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"\b(20\d{2})-\d{1,2}-\d{1,2}\b", md)
+    if m:
+        return int(m.group(1))
+    return None
 
 
 def team_results(cal_md, name, today, limit=5):
@@ -123,16 +143,23 @@ def h2h_info(match_url, our_team):
     матч идут РАЗНЫМИ строками ('* 27 июл., вс, 14:00' затем
     '[Волна]...[10 - 0]...[АйТи]...'), поэтому дата запоминается и
     приклеивается к ближайшей строке матча (не далее 6 строк —
-    защита от протухшей даты). После чистки ссылок вставляем
-    хвостовой пробел (LINK_RE) — иначе соседние ссылки слипаются
-    ('Волна10 - 0АйТи'). В строках истории команды могут писаться
-    короткими именами ('АйТи') — сверяемся по OUR_ALIASES и по
-    словам имени соперника. Хвосты строки ('Кубок Старз,
-    Чемпионат') обрезаем по маркерам названия турнира. Заглушка
-    анти-бота (короткий ответ) добирается повторными запросами —
-    не более двух, чтобы не жечь квоту Jina. Возвращает: None —
-    блока истории нет вовсе (дебют); {'rows': []} — блок есть, но
-    не докачался/не распознался (блок опускается, не 'Дебют')."""
+    защита от протухшей даты). ГОД в строках истории отсутствует и
+    по месяцу не вычисляется (27 июля — 2025-й, 22 сентября —
+    2024-й), поэтому год берём со страницы самого матча: в строке
+    истории есть ссылка ollf.ru/match/<id>, страница скачивается
+    один раз на матч; если год там не найден — запасная эвристика
+    по месяцу. Формат строки: '27 июл. 2025, Волна 10 - 0 АйТи'.
+    День недели (пн..вс, с точкой и без) и время в пост не идут.
+    После чистки ссылок вставляем хвостовой пробел (LINK_RE) —
+    иначе соседние ссылки слипаются ('Волна10 - 0АйТи'). В строках
+    истории команды могут писаться короткими именами ('АйТи') —
+    сверяемся по OUR_ALIASES и по словам имени соперника. Хвосты
+    строки ('Кубок Старз, Чемпионат') обрезаем по маркерам
+    названия турнира. Заглушка анти-бота (короткий ответ)
+    добирается не более чем двумя повторными запросами.
+    Возвращает: None — блока истории нет вовсе (дебют);
+    {'rows': []} — блок есть, но не докачался/не распознался
+    (блок опускается, не 'Дебют')."""
     url = match_url + "?active=history"
 
     def stub(x):
@@ -163,51 +190,99 @@ def h2h_info(match_url, our_team):
         other_tokens = [other.lower()]
     idx = md.lower().find("личные встречи")
     zone = md[idx: idx + 12000]
-    # Дата: число + сокращённый месяц, опционально день недели и
-    # время ('27 июл., вс, 14:00'). Счёт строго через тире — время
-    # '14:00' и сезон '25/26' мимо
-    month_re = re.compile(
-        r"\b\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
-        r"|окт|нояб|дек)[а-яё]*\.?(?:,?\s*в[ср]\.?)?"
-        r"(?:\s*\d{1,2}:\d{2})?", re.I)
+    today = datetime.now(bot.MSK).date()
+    mon_num = {"янв": 1, "фев": 2, "мар": 3, "апр": 4,
+               "май": 5, "мая": 5, "июн": 6, "июл": 7, "авг": 8,
+               "сент": 9, "окт": 10, "нояб": 11, "дек": 12}
+    # Ядро даты: число + сокращённый месяц ('27 июл'). День недели,
+    # время и год в строках истории не показываются
+    date_core_re = re.compile(
+        r"\b(\d{1,2})\s+(янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
+        r"|окт|нояб|дек)[а-яё]*", re.I)
     score_re = re.compile(r"\b(\d{1,2})\s*[-–—]\s*(\d{1,2})\b")
     tail_re = re.compile(
         r"\s(?:Мини-футбол|Кубок|Чемпионат|Первенство|Лига|Суперлига"
         r"|Группа|Сезон)\b.*$", re.I)
-    rows = []
+    weekday_re = re.compile(r",?\s*\b(?:пн|вт|ср|чт|пт|сб|вс)\b\.?",
+                            re.I)
+    time_re = re.compile(r"\d{1,2}:\d{2}")
+    match_url_re = re.compile(r"\(https://ollf\.ru/match/(\d+)\)")
+
+    def core_str_of(dc):
+        return str(int(dc.group(1))) + " " + dc.group(2).lower() + "."
+
+    found = []  # {'mid': id матча или None, 'date': '27 июл.' или '',
+                #  'body': 'Волна 10 - 0 АйТи'}
+    seen_mids = set()
     pending = ""
     pending_age = 0
     for line in zone.splitlines():
-        s = links(line.strip())
+        raw = line.strip()
+        s = links(raw)
         s = re.sub(r"^\*+\s*", "", s)
         if "|" in s:
             s = s.replace("|", " ").strip()
         low = s.lower()
-        dm = month_re.search(s)
         sm = score_re.search(s)
         has_teams = (any(a in low for a in OUR_ALIASES)
                      and any(t in low for t in other_tokens))
-        if dm and not sm:
+        dc = date_core_re.search(s)
+        if dc and not sm:
             # Строка-заголовок с датой: запоминаем до строки матча
-            pending = dm.group(0).strip()
+            pending = core_str_of(dc)
             pending_age = 0
             continue
         if sm and has_teams:
-            # Дата уже в строке — не дублируем; иначе приклеиваем
-            row = s if dm else ((pending + " " + s).strip()
-                                if pending else s)
-            m = tail_re.search(row)
+            um = match_url_re.search(raw)
+            mid = um.group(1) if um else None
+            if mid and mid in seen_mids:
+                continue
+            if mid:
+                seen_mids.add(mid)
+            part = s
+            if dc:
+                # Дата уже в строке — вырезаем её
+                part = s[:dc.start()] + s[dc.end():]
+            # День недели и время в пост не идут
+            part = weekday_re.sub("", part)
+            part = time_re.sub("", part)
+            m = tail_re.search(part)
             if m:
-                row = row[:m.start()].strip()
-            row = re.sub(r"\s+", " ", row).strip()
-            if row and row not in rows:
-                rows.append(row[:160])
+                part = part[:m.start()]
+            body = re.sub(r"\s+", " ", part).strip().strip(",; ")
+            found.append({"mid": mid,
+                          "date": core_str_of(dc) if dc else pending,
+                          "body": body[:120]})
             pending, pending_age = "", 0
             continue
         # Дата протухает, если матч не нашёлся за 6 строк
         pending_age += 1
         if pending and pending_age > 6:
             pending = ""
+    rows = []
+    for r in found:
+        year = None
+        if r["mid"]:
+            # Год — со страницы самого матча, один запрос на матч
+            page = bot.jina("https://ollf.ru/match/" + r["mid"])
+            if not stub(page):
+                year = h2h_year_of(page)
+            if year is None:
+                print("Личные встречи: год матча", r["mid"],
+                      "со страницы не найден — эвристика по месяцу")
+        if year is None and r["date"]:
+            # Запасной путь: месяц уже прошёл в этом году — этот год,
+            # иначе предыдущий (может ошибаться на давних сезонах)
+            mc = re.match(r"\d{1,2}\s+([а-яё]+)\.", r["date"])
+            mnum = mon_num.get(mc.group(1), today.month) if mc \
+                else today.month
+            year = today.year if mnum <= today.month \
+                else today.year - 1
+        head = (r["date"] + " " + str(year)) if r["date"] else ""
+        row = (head + ", " + r["body"]) if head else r["body"]
+        row = re.sub(r"\s+", " ", row).strip().strip(",")
+        if row and row not in rows:
+            rows.append(row[:160])
     if not rows:
         print("Личные встречи: блок найден, строки не распознаны "
               "(для отладки). Обработанные строки блока:")
@@ -451,16 +526,6 @@ def status_block(opp_row, our_row, form_rows):
     return s
 
 
-def manner_of(yc, rc, games):
-    """Вердикт о манере игры по числу карточек на матч."""
-    rate = (yc + rc) / max(1, games)
-    if rate >= 0.4:
-        return "играют жёстко, карточки для них обычное дело"
-    if rate >= 0.2:
-        return "умеренно жёсткая манера игры"
-    return "играют деликатно, без грубости"
-
-
 def dossier_block(d, title):
     """Текст досье: одинаковый формат для сезона и для всего времени."""
     wr = round(100 * d["wins"] / max(1, d["games"]))
@@ -473,8 +538,7 @@ def dossier_block(d, title):
             + num_str(d["gf"] / max(1, d["games"])) + ":"
             + num_str(d["ga"] / max(1, d["games"]))
             + "\nДисциплина: " + str(d["yc"]) + " ЖК, "
-            + str(d["rc"]) + " КК — "
-            + manner_of(d["yc"], d["rc"], d["games"]))
+            + str(d["rc"]) + " КК")
 
 
 def build_post(match_url, cal_md=""):
