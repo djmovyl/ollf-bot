@@ -20,7 +20,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.8 (18.12.2026)"
+VERSION = "opponent-1.9 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
@@ -124,7 +124,7 @@ def h2h_info(match_url, our_team):
     ours_left = bot.OUR_KEY in t1h.upper()
     other = t2h if ours_left else t1h
     idx = md.lower().find("личные встречи")
-    zone = md[idx: idx + 6000]
+    zone = md[idx: idx + 12000]
     # Счёт строго через тире — время '12:30' и сезон '25/26' мимо
     month_re = re.compile(
         r"\b\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
@@ -454,8 +454,9 @@ def build_post(match_url, cal_md=""):
                               for r in cal_rows))
     except Exception:
         print("Пост соперника: последние матчи не собраны (продолжаем)")
-    # Личные встречи: только строки игр; нет истории — «Дебют»,
-    # история есть, но не распозналась — блок опускаем без «Дебют»
+    # Личные встречи: ВСЕ строки истории без ограничения количества;
+    # нет истории — «Дебют», история есть, но не распозналась —
+    # блок опускается (не выдаём «Дебют» за распознанный сайт)
     try:
         h2h = h2h_info(match_url, our_team)
         if h2h is None:
@@ -464,7 +465,7 @@ def build_post(match_url, cal_md=""):
         elif h2h["rows"]:
             blocks.append("🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
                           + "\n".join("• " + bot.esc(row)
-                                      for row in h2h["rows"][:3]))
+                                      for row in h2h["rows"]))
     except Exception:
         print("Пост соперника: история не собрана (продолжаем)")
     # Ключевые игроки соперника: номера из базы и протоколов
@@ -508,6 +509,16 @@ def main():
     if not match_url:
         print("Наш матч не найден — выходим")
         return
+    # Проверка на конкретном матче: OPP_TEST_MATCH=<url> python ...
+    # (только для test_log — prod всегда идёт по расписанию календаря)
+    test_match = os.environ.get("OPP_TEST_MATCH", "").strip()
+    if test_match:
+        if MODE != "test_log":
+            print("OPP_TEST_MATCH игнорируется вне test_log")
+        else:
+            match_url = test_match
+            mdate = mtime = None
+            print("ТЕСТ: матч подменён вручную:", match_url)
     st = load_own()
     # Флаг дубля работает только в prod: тестовые прогоны должны
     # свободно повторяться без зачистки состояния
