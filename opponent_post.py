@@ -20,7 +20,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.7 (18.12.2026)"
+VERSION = "opponent-1.8 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
@@ -108,51 +108,51 @@ def team_results(cal_md, name, today, limit=5):
 
 
 def h2h_info(match_url, our_team):
-    """Личные встречи со вкладки '?active=history'. Возвращает dict или
-    None, если блока нет (первая встреча). Черновой парсер: формат
-    подтверждаем ручным прогоном test_log."""
+    """Личные встречи со вкладки '?active=history'. Блок на сайте
+    агрегирует ВСЮ историю пары команд (встречается и прошлый сезон —
+    например, 'Мини-футбол 25/26'). Нужны только строки встреч:
+    дата + обе команды + счёт через тире. Хвосты строки ('Мини-футбол
+    25/26, Группа 1...') обрезаем по последнему упоминанию соперника.
+    Сводка с счётчиками побед в пост не идёт. Возвращает:
+    None — блока истории нет вовсе (дебют); {'rows': []} — блок есть,
+    но строки не распознались (блок опускается, не 'Дебют').
+    Черновой парсер: формат подтверждаем ручным прогоном test_log."""
     md = bot.jina(match_url + "?active=history")
     if not md or "личные встречи" not in md.lower():
         return None
-    res = {"rows": []}
     t1h, t2h = bot.parse_teams(md)
-    m = re.search(r"(\d+)\s*[^0-9]{0,60}КОЛИЧЕСТВО ПОБЕД[^0-9]{0,60}(\d+)",
-                  md, re.I)
-    if m:
-        res["left_wins"], res["right_wins"] = \
-            int(m.group(1)), int(m.group(2))
-    m = re.search(r"(\d+)\s*[^0-9]{0,60}МЯЧЕЙ ЗАБИТО[^0-9]{0,60}(\d+)",
-                  md, re.I)
-    if m:
-        res["left_goals"], res["right_goals"] = \
-            int(m.group(1)), int(m.group(2))
-    m = re.search(r"(\d+)\s*МАТЧ", md, re.I)
-    if m:
-        res["total"] = int(m.group(1))
-    for line in md.splitlines():
-        s = line.strip()
+    ours_left = bot.OUR_KEY in t1h.upper()
+    other = t2h if ours_left else t1h
+    idx = md.lower().find("личные встречи")
+    zone = md[idx: idx + 6000]
+    # Счёт строго через тире — время '12:30' и сезон '25/26' мимо
+    month_re = re.compile(
+        r"\b\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
+        r"|окт|нояб|дек)[а-яё]*", re.I)
+    score_re = re.compile(r"\b(\d{1,2})\s*[-–—]\s*(\d{1,2})\b")
+    rows = []
+    for line in zone.splitlines():
+        s = bot.PAT_LINK.sub(lambda m: m.group(1), line.strip())
         if "|" in s:
             s = s.replace("|", " ").strip()
-        sm = bot.SCORE_ANY.search(s)
-        dm = re.search(r"\b\d{1,2}\s+(?:январ|феврал|март|апрел|ма[йя]"
-                       r"|июн|июл|август|сентябр|октябр|ноябр|декабр)",
-                       s, re.I)
-        if sm and dm and s not in res["rows"]:
-            res["rows"].append(s[:160])
-    if not res["rows"] and "left_wins" not in res:
-        idx = md.lower().find("личные встречи")
-        print("Личные встречи: блок найден, счётчики не распознаны. "
-              "Окно (для отладки):", md[idx: idx + 800])
-        return None
-    res["our_wins"] = (res.get("left_wins", 0)
-                       if t1h == our_team else res.get("right_wins", 0))
-    res["opp_wins"] = (res.get("right_wins", 0)
-                       if t1h == our_team else res.get("left_wins", 0))
-    res["our_goals"] = (res.get("left_goals", 0)
-                        if t1h == our_team else res.get("right_goals", 0))
-    res["opp_goals"] = (res.get("right_goals", 0)
-                        if t1h == our_team else res.get("left_goals", 0))
-    return res
+        if not (month_re.search(s) and our_team in s
+                and other in s and score_re.search(s)):
+            continue
+        # Хвост отсекаем по последнему упоминанию соперника —
+        # так пропадут и сезон, и тур, и многоточие
+        end = s.rfind(other)
+        if end >= 0:
+            end += len(other)
+        else:
+            end = score_re.search(s).end()
+        s = s[:end].strip()
+        if s not in rows:
+            rows.append(s)
+    if not rows:
+        print("Личные встречи: блок найден, строки не распознаны "
+              "(для отладки), окно:",
+              zone[:600].replace("\n", " ¶ "))
+    return {"rows": rows}
 
 
 def team_stats(team_id):
@@ -454,29 +454,17 @@ def build_post(match_url, cal_md=""):
                               for r in cal_rows))
     except Exception:
         print("Пост соперника: последние матчи не собраны (продолжаем)")
-    # Личные встречи или дебют
+    # Личные встречи: только строки игр; нет истории — «Дебют»,
+    # история есть, но не распозналась — блок опускаем без «Дебют»
     try:
         h2h = h2h_info(match_url, our_team)
-        if h2h:
-            total = h2h.get("total") or (h2h.get("our_wins", 0)
-                                         + h2h.get("opp_wins", 0)
-                                         + len(h2h["rows"]))
-            blocks.append("🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
-                          + str(total) + " "
-                          + bot.plural(total, "матч", "матча", "матчей")
-                          + ", побед у нас "
-                          + str(h2h.get("our_wins", 0))
-                          + ", у соперника "
-                          + str(h2h.get("opp_wins", 0))
-                          + ", мячи " + str(h2h.get("our_goals", 0))
-                          + ":" + str(h2h.get("opp_goals", 0))
-                          + ("\n" + "\n".join(
-                              "• " + bot.esc(row)
-                              for row in h2h["rows"][:3])
-                              if h2h["rows"] else ""))
-        else:
+        if h2h is None:
             blocks.append("🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
                           "Дебют — встречаемся впервые!")
+        elif h2h["rows"]:
+            blocks.append("🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
+                          + "\n".join("• " + bot.esc(row)
+                                      for row in h2h["rows"][:3]))
     except Exception:
         print("Пост соперника: история не собрана (продолжаем)")
     # Ключевые игроки соперника: номера из базы и протоколов
