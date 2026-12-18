@@ -20,11 +20,14 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.9 (18.12.2026)"
+VERSION = "opponent-1.11 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
 FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
+# Как нашу команду пишут в старых матчах: полное имя и бывшее «АйТи».
+# В нижнем регистре — сверяемся вхождением в строку строки истории
+OUR_ALIASES = ("itprovider", "айти")
 
 
 def load_own():
@@ -109,20 +112,42 @@ def team_results(cal_md, name, today, limit=5):
 
 def h2h_info(match_url, our_team):
     """Личные встречи со вкладки '?active=history'. Блок на сайте
-    агрегирует ВСЮ историю пары команд (встречается и прошлый сезон —
-    например, 'Мини-футбол 25/26'). Нужны только строки встреч:
-    дата + обе команды + счёт через тире. Хвосты строки ('Мини-футбол
-    25/26, Группа 1...') обрезаем по последнему упоминанию соперника.
-    Сводка с счётчиками побед в пост не идёт. Возвращает:
+    агрегирует ВСЮ историю пары команд (прошлые сезоны и другие
+    турниры — например, Кубок Старз), но не саму игру, для которой
+    строится превью. В строках истории обе команды могут писаться
+    короткими именами ('АйТи', 'Волна'), поэтому сверяемся по
+    псевдонимам нашей команды (OUR_ALIASES) и по словам имени
+    соперника. Хвосты строки ('Кубок Старз, Чемпионат', 'Мини-футбол
+    25/26, Группа 1...') обрезаем по маркерам названия турнира.
+    Заглушка анти-бота (короткий ответ) добирается повторными
+    запросами с требованием маркера блока. Возвращает:
     None — блока истории нет вовсе (дебют); {'rows': []} — блок есть,
-    но строки не распознались (блок опускается, не 'Дебют').
+    но не докачался/не распознался (блок опускается, не 'Дебют').
     Черновой парсер: формат подтверждаем ручным прогоном test_log."""
-    md = bot.jina(match_url + "?active=history")
-    if not md or "личные встречи" not in md.lower():
-        return None
+    url = match_url + "?active=history"
+
+    def stub(x):
+        return not x or len(x) < 1000
+
+    md = bot.jina(url)
+    if stub(md):
+        # Заглушка анти-бота: добираем, требуя маркер блока истории
+        for _ in range(4):
+            md = bot.jina(url, must_contain="личные встречи")
+            if not stub(md):
+                break
+    if stub(md):
+        print("Личные встречи: страница не докачалась — блок опускаем")
+        return {"rows": []}
+    if "личные встречи" not in md.lower():
+        return None  # полноценная страница без истории — дебют
     t1h, t2h = bot.parse_teams(md)
-    ours_left = bot.OUR_KEY in t1h.upper()
+    ours_left = any(a in t1h.lower() for a in OUR_ALIASES)
     other = t2h if ours_left else t1h
+    other_tokens = [w for w in re.split(r"[\s.,—-]+", other.lower())
+                    if len(w) >= 4]
+    if not other_tokens:
+        other_tokens = [other.lower()]
     idx = md.lower().find("личные встречи")
     zone = md[idx: idx + 12000]
     # Счёт строго через тире — время '12:30' и сезон '25/26' мимо
@@ -130,24 +155,27 @@ def h2h_info(match_url, our_team):
         r"\b\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
         r"|окт|нояб|дек)[а-яё]*", re.I)
     score_re = re.compile(r"\b(\d{1,2})\s*[-–—]\s*(\d{1,2})\b")
+    tail_re = re.compile(
+        r"\s(?:Мини-футбол|Кубок|Чемпионат|Первенство|Лига|Суперлига"
+        r"|Группа|Сезон)\b.*$", re.I)
     rows = []
     for line in zone.splitlines():
         s = bot.PAT_LINK.sub(lambda m: m.group(1), line.strip())
         if "|" in s:
             s = s.replace("|", " ").strip()
-        if not (month_re.search(s) and our_team in s
-                and other in s and score_re.search(s)):
+        low = s.lower()
+        if not (month_re.search(s) and score_re.search(s)
+                and any(a in low for a in OUR_ALIASES)
+                and any(t in low for t in other_tokens)):
             continue
-        # Хвост отсекаем по последнему упоминанию соперника —
-        # так пропадут и сезон, и тур, и многоточие
-        end = s.rfind(other)
-        if end >= 0:
-            end += len(other)
-        else:
-            end = score_re.search(s).end()
-        s = s[:end].strip()
-        if s not in rows:
-            rows.append(s)
+        # Хвост отсекаем по маркеру названия турнира/сезона —
+        # так пропадут и «Кубок Старз, Чемпионат», и «Мини-футбол
+        # 25/26, Группа 1», и многоточие
+        m = tail_re.search(s)
+        if m:
+            s = s[:m.start()].strip()
+        if s and s not in rows:
+            rows.append(s[:160])
     if not rows:
         print("Личные встречи: блок найден, строки не распознаны "
               "(для отладки), окно:",
@@ -455,8 +483,8 @@ def build_post(match_url, cal_md=""):
     except Exception:
         print("Пост соперника: последние матчи не собраны (продолжаем)")
     # Личные встречи: ВСЕ строки истории без ограничения количества;
-    # нет истории — «Дебют», история есть, но не распозналась —
-    # блок опускается (не выдаём «Дебют» за распознанный сайт)
+    # нет истории — «Дебют», история есть, но не докачалась или не
+    # распозналась — блок опускается (не выдаём «Дебют» за сайт)
     try:
         h2h = h2h_info(match_url, our_team)
         if h2h is None:
