@@ -368,7 +368,9 @@ def main():
         print("Наш матч не найден — выходим")
         return
     st = load_own()
-    if st.get("opponent_post_match") == match_url:
+    # Флаг дубля работает только в prod: тестовые прогоны должны
+    # свободно повторяться без зачистки состояния
+    if MODE == "prod" and st.get("opponent_post_match") == match_url:
         print("Пост для этого матча уже отправлен — выходим")
         return
     tk = (now.year, now.month, now.day)
@@ -386,9 +388,10 @@ def main():
         return
     print("---- ПОСТ СОПЕРНИКА ----")
     bot.send(post)
-    st["opponent_post_match"] = match_url
-    st["opponent_post_date"] = now.strftime("%Y-%m-%d")
-    save_own(st)
+    if MODE == "prod":
+        st["opponent_post_match"] = match_url
+        st["opponent_post_date"] = now.strftime("%Y-%m-%d")
+        save_own(st)
 
 
 if __name__ == "__main__":
