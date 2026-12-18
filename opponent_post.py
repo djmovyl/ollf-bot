@@ -20,7 +20,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.6 (18.12.2026)"
+VERSION = "opponent-1.7 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
@@ -204,49 +204,38 @@ def team_stats(team_id):
     return res
 
 
-def protocol_numbers(match_url, names):
-    """Номера игроков из протокола матча '?active=protocol'. Берём
-    ПОЛНЫЙ HTML (маркдаун Jina переставляет строки стартовых составов
-    и разрывает пары 'номер — имя'). В строке состава номер прилегает
-    к имени: слева ('16 Бекенов Станислав') или справа ('Орлов
-    Сергей 16', возможно с '(К)' между). Черновой парсер: формат
-    подтверждаем ручным прогоном test_log."""
+def protocol_numbers(match_url, names, team_id=None):
+    """Номера игроков из протокола матча '?active=protocol'. Протокол —
+    не таблица, а список <li class="protocol__item">: номер в спане
+    'protocol__number-text', имя — в следующей ссылке
+    'protocol__link'. Берём ПОЛНЫЙ HTML, разбираем только блок своей
+    команды (фильтр по team_id), имена сверяем с нужным списком.
+    Черновой парсер: формат подтверждаем ручным прогоном test_log."""
     if not match_url or not names:
         return {}
     html = bot.jina_full_html(match_url + "?active=protocol")
     if not html:
         return {}
     res = {}
-    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I):
-        cells = [re.sub(r"\s+", " ", bot.strip_tags(c)).strip()
-                 for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr,
-                                     re.S | re.I)]
-        row_text = " ".join(c for c in cells if c)
-        for name in names:
-            if name in res or name not in row_text:
-                continue
-            pos = row_text.find(name)
-            num = None
-            # Номер слева от имени (возможно, с '(К)' между)
-            pre = re.search(r"(\d{1,2})\s*(?:\([Кк]\)\s*)?$",
-                            row_text[:pos])
-            if pre:
-                num = int(pre.group(1))
-            else:
-                # Номер справа от имени
-                post = re.search(
-                    r"^\s*(?:\([Кк]\)\s*)?(\d{1,2})\b",
-                    row_text[pos + len(name):])
-                if post:
-                    num = int(post.group(1))
-            if num is not None:
-                res[name] = num
-                print("Номер из протокола:", name, "->", num,
-                      "| строка:", row_text[:140])
+    # Блоки 'protocol__unit' — по одному на команду в матче
+    units = re.split(r'class="protocol__unit"', html)
+    for unit in units[1:]:
+        if team_id and ("team_id=" + str(team_id)) not in unit:
+            continue
+        for m in re.finditer(
+                r'protocol__number-text">\s*(\d{1,2})\s*</span>'
+                r'.*?protocol__link[^>]*>(.*?)</a>',
+                unit, re.S):
+            num = int(m.group(1))
+            who = re.sub(r"\s+", " ",
+                         bot.strip_tags(m.group(2))).strip()
+            for n in names:
+                if n not in res and n and (n == who or n in who):
+                    res[n] = num
+                    print("Номер из протокола:", n, "->", num,
+                          "| ссылка на игрока:", who[:60])
     if not res:
-        i = html.lower().find("составы")
-        if i < 0:
-            i = html.lower().find("протокол")
+        i = html.find("protocol__list")
         print("Протокол", match_url, ": номера не найдены "
               "(для отладки), окно:",
               html[max(0, i - 100): i + 1500].replace("\n", " ¶ "))
@@ -344,7 +333,7 @@ def key_players_block(team_id, cal_rows):
             if not need or fetched >= 3 or not r.get("url"):
                 continue
             fetched += 1
-            nums = protocol_numbers(r["url"], need)
+            nums = protocol_numbers(r["url"], need, team_id)
             for n, v in nums.items():
                 found[n] = v
                 need.remove(n)
@@ -388,9 +377,9 @@ def status_block(opp_row, our_row, form_rows):
          + bot.plural(opp_row["games"], "игре", "играх", "играх"))
     if form:
         s += "\nФорма последних 5 матчей: " + form
-    s += ("\nЗабивает ~" + num_str(opp_gf) + " за игру (наши — "
+    s += ("\nЗабивает ~" + num_str(opp_gf) + " за игру (мы — "
           + num_str(our_gf) + "), пропускает ~" + num_str(opp_ga)
-          + " (наши — " + num_str(our_ga) + ")")
+          + " (мы — " + num_str(our_ga) + ")")
     return s
 
 
@@ -512,8 +501,7 @@ def build_post(match_url, cal_md=""):
     except Exception:
         print("Пост соперника: досье не собрано (продолжаем):")
         print(traceback.format_exc())
-    blocks.append("Все карты на стол — остаётся обыграть их на поле!"
-                  " ⚽🔥")
+    blocks.append("Вперед, ITPROVIDER! ⚽🔥")
     return "\n\n".join(b.strip() for b in blocks if b.strip())
 
 
