@@ -20,13 +20,13 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.11 (18.12.2026)"
+VERSION = "opponent-1.12 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
 FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
 # Как нашу команду пишут в старых матчах: полное имя и бывшее «АйТи».
-# В нижнем регистре — сверяемся вхождением в строку строки истории
+# В нижнем регистре — сверяемся вхождением в строку истории
 OUR_ALIASES = ("itprovider", "айти")
 
 
@@ -39,6 +39,8 @@ def load_own():
 
 
 def save_own(s):
+    with open(OWN_STATE) as f:
+        pass
     with open(OWN_STATE, "w") as f:
         json.dump(s, f)
 
@@ -55,7 +57,7 @@ def load_numbers():
 
 def save_numbers(d):
     try:
-        with open(NUMBERS_FILE, "w") as f:
+        with open(NUMBERS_FILE) as f:
             json.dump(d, f, ensure_ascii=False)
     except Exception:
         print("Не удалось сохранить базу номеров:", NUMBERS_FILE)
@@ -114,16 +116,18 @@ def h2h_info(match_url, our_team):
     """Личные встречи со вкладки '?active=history'. Блок на сайте
     агрегирует ВСЮ историю пары команд (прошлые сезоны и другие
     турниры — например, Кубок Старз), но не саму игру, для которой
-    строится превью. В строках истории обе команды могут писаться
-    короткими именами ('АйТи', 'Волна'), поэтому сверяемся по
-    псевдонимам нашей команды (OUR_ALIASES) и по словам имени
-    соперника. Хвосты строки ('Кубок Старз, Чемпионат', 'Мини-футбол
-    25/26, Группа 1...') обрезаем по маркерам названия турнира.
-    Заглушка анти-бота (короткий ответ) добирается повторными
-    запросами с требованием маркера блока. Возвращает:
-    None — блока истории нет вовсе (дебют); {'rows': []} — блок есть,
-    но не докачался/не распознался (блок опускается, не 'Дебют').
-    Черновой парсер: формат подтверждаем ручным прогоном test_log."""
+    строится превью. Формат маркдауна подтверждён прогоном: дата и
+    матч идут РАЗНЫМИ строками ('* 27 июл., вс, 14:00' затем
+    '[Волна]...[10 - 0]...[АйТи]...'), поэтому дата запоминается и
+    приклеивается к ближайшей строке матча (не далее 6 строк —
+    защита от протухшей даты). В строках истории команды могут
+    писаться короткими именами ('АйТи') — сверяемся по OUR_ALIASES
+    и по словам имени соперника. Хвосты строки ('Кубок Старз,
+    Чемпионат') обрезаем по маркерам названия турнира. Заглушка
+    анти-бота (короткий ответ) добирается повторными запросами.
+    Возвращает: None — блока истории нет вовсе (дебют); {'rows': []}
+    — блок есть, но не докачался/не распознался (блок опускается,
+    не 'Дебют')."""
     url = match_url + "?active=history"
 
     def stub(x):
@@ -150,32 +154,51 @@ def h2h_info(match_url, our_team):
         other_tokens = [other.lower()]
     idx = md.lower().find("личные встречи")
     zone = md[idx: idx + 12000]
-    # Счёт строго через тире — время '12:30' и сезон '25/26' мимо
+    # Дата: число + сокращённый месяц, опционально день недели и
+    # время ('27 июл., вс, 14:00'). Счёт строго через тире — время
+    # '14:00' и сезон '25/26' мимо
     month_re = re.compile(
         r"\b\d{1,2}\s+(?:янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
-        r"|окт|нояб|дек)[а-яё]*", re.I)
+        r"|окт|нояб|дек)[а-яё]*\.?(?:,?\s*в[ср]\.?)?"
+        r"(?:\s*\d{1,2}:\d{2})?", re.I)
     score_re = re.compile(r"\b(\d{1,2})\s*[-–—]\s*(\d{1,2})\b")
     tail_re = re.compile(
         r"\s(?:Мини-футбол|Кубок|Чемпионат|Первенство|Лига|Суперлига"
         r"|Группа|Сезон)\b.*$", re.I)
     rows = []
+    pending = ""
+    pending_age = 0
     for line in zone.splitlines():
         s = bot.PAT_LINK.sub(lambda m: m.group(1), line.strip())
+        s = re.sub(r"^\*+\s*", "", s)
         if "|" in s:
             s = s.replace("|", " ").strip()
         low = s.lower()
-        if not (month_re.search(s) and score_re.search(s)
-                and any(a in low for a in OUR_ALIASES)
-                and any(t in low for t in other_tokens)):
+        dm = month_re.search(s)
+        sm = score_re.search(s)
+        has_teams = (any(a in low for a in OUR_ALIASES)
+                     and any(t in low for t in other_tokens))
+        if dm and not sm:
+            # Строка-заголовок с датой: запоминаем до строки матча
+            pending = dm.group(0).strip()
+            pending_age = 0
             continue
-        # Хвост отсекаем по маркеру названия турнира/сезона —
-        # так пропадут и «Кубок Старз, Чемпионат», и «Мини-футбол
-        # 25/26, Группа 1», и многоточие
-        m = tail_re.search(s)
-        if m:
-            s = s[:m.start()].strip()
-        if s and s not in rows:
-            rows.append(s[:160])
+        if sm and has_teams:
+            # Дата уже в строке — не дублируем; иначе приклеиваем
+            row = s if dm else ((pending + " " + s).strip()
+                                if pending else s)
+            m = tail_re.search(row)
+            if m:
+                row = row[:m.start()].strip()
+            row = re.sub(r"\s+", " ", row).strip()
+            if row and row not in rows:
+                rows.append(row[:160])
+            pending, pending_age = "", 0
+            continue
+        # Дата протухает, если матч не нашёлся за 6 строк
+        pending_age += 1
+        if pending and pending_age > 6:
+            pending = ""
     if not rows:
         print("Личные встречи: блок найден, строки не распознаны "
               "(для отладки), окно:",
