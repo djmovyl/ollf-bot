@@ -2,9 +2,11 @@ name: FC ITPROVIDER Match Bot
 
 on:
   schedule:
-    # Пятница–воскресенье, каждые 10 минут
-    cron: "*/10 * * * 5,6,0"
-  workflow_dispatch:  # ручной запуск: тихий тест (только лог)
+    # Пятница–воскресенье, каждые 10 минут.
+    # Дни недели: 5=пятница, 6=суббота, 0=воскресенье.
+    # Cron считается по UTC: покрытие = МСК пт 03:00 — МСК пн 03:00.
+    - cron: "*/10 * * * 5,6,0"
+  workflow_dispatch:         # ручной запуск: тихий тест (только лог)
 
 concurrency:
   group: bot-run
@@ -13,8 +15,8 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    # Увеличиваем таймаут до 240 минут (4 часа)
-    timeout-minutes: 240
+    # Живой цикл матч-дня держит прогон до ~2,5 часов
+    timeout-minutes: 180
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -30,8 +32,7 @@ jobs:
       - name: Restore bot state
         uses: actions/cache/restore@v4
         with:
-          # Используем переменную для имени файла состояния
-          path: ${{ github.event_name == 'workflow_dispatch' && 'test_state.json' || 'prod_state.json' }}
+          path: prod_state.json
           key: bot-state-${{ github.run_id }}
           restore-keys: |
             bot-state-
@@ -46,7 +47,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
           CHANNEL_2: ${{ secrets.CHANNEL_2 }}
-          CHANNEL_3: ${{ secrets.CHANNEL_3 }}  # Добавляем новый канал
+          CHANNEL_3: ${{ secrets.CHANNEL_3 }}
           TG_API_URL: ${{ secrets.TG_API_URL }}
           TG_PROXY_SECRET: ${{ secrets.TG_PROXY_SECRET }}
           JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
@@ -56,6 +57,5 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          # Используем переменную для имени файла состояния
-          path: ${{ github.event_name == 'workflow_dispatch' && 'test_state.json' || 'prod_state.json' }}
+          path: prod_state.json
           key: bot-state-${{ github.run_id }}
