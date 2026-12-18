@@ -19,7 +19,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.2 (18.12.2026)"
+VERSION = "opponent-1.3 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
 FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
@@ -132,48 +132,74 @@ def h2h_info(match_url, our_team):
 
 
 def dossier(team_id):
-    """Досье команды со страницы статистики — строка ТЕКУЩЕГО сезона
-    (метка 'Сезон <текущий год>'). Колонки по скрину:
-    И В ВО ВТН Н ПТН ПО П МЗ МП ЖК КК. Контроль сходимости:
-    победы + ничьи + поражения = матчи. Если строки текущего сезона
-    нет — блок опускается, в лог печатается окно для отладки."""
+    """Досье команды со страницы статистики: строка ТЕКУЩЕГО сезона
+    ('Сезон <год>'). Числа берём из той же строки после метки года:
+    И В ВО ВПн Н ППн ПО П МЗ МП ЖК КК (хвостовую колонку минут
+    игнорируем). Контроль сходимости: победы + ничьи + поражения =
+    матчи. Если строки текущего сезона нет — блок опускается."""
     if not team_id:
         return None
     md = bot.jina("https://ollf.ru/team/" + str(team_id) + "/stats")
     if not md:
         return None
-    year = datetime.now(bot.MSK).year
-    m = re.search(r"Сезон\s+" + str(year)
-                  + r"\s*((?:\d{1,4}[^\d]{0,6}){12,14})", md)
-    if not m:
-        idx = md.find("Сезон")
-        print("Досье: строка сезона", year, "не распознана "
-              "(для отладки), окно:",
-              md[max(0, idx - 100): idx + 500].replace("\n", " ¶ "))
-        return None
-    nums = [int(x) for x in re.findall(r"\d{1,4}", m.group(1))]
-    # Возможен лишний первый элемент — номер строки ('1', '2', ...):
-    # пробуем и с ним, и без него, контроль сходимости решает
-    cands = [nums[:12]]
-    if len(nums) >= 13:
-        cands.append(nums[1:13])
-    for c in cands:
-        games, w1, w2, w3, dr, l1, l2, l3, gf, ga, yc, rc = c
+    year = str(datetime.now(bot.MSK).year)
+    for line in md.splitlines():
+        if "сезон" not in line.lower() or year not in line:
+            continue
+        # Числа — только после метки года в ЭТОЙ строке, иначе в
+        # захват попадёт индекс строки или id сезона из ссылки
+        tail = line.split(year, 1)[1]
+        nums = [int(x) for x in re.findall(r"\d{1,4}", tail)]
+        if len(nums) < 12:
+            continue
+        g, w1, w2, w3, dr, l1, l2, l3, gf, ga, yc, rc = nums[:12]
         wins, losses = w1 + w2 + w3, l1 + l2 + l3
-        if wins + dr + losses == games:
-            return {"games": games, "wins": wins, "draws": dr,
+        if wins + dr + losses == g:
+            return {"games": g, "wins": wins, "draws": dr,
                     "losses": losses, "gf": gf, "ga": ga,
                     "yc": yc, "rc": rc}
-    print("Досье: контроль не сошёлся (для отладки):", nums)
+        print("Досье: контроль не сошёлся (для отладки), строка:",
+              line[:200])
+    idx = md.find("Сезон")
+    print("Досье: строка сезона", year, "не найдена (для отладки), "
+          "окно:", md[max(0, idx - 100): idx + 500].replace("\n", " ¶ "))
     return None
+
+
+_num_cache = {}
+
+
+def player_number(url):
+    """Игровой номер со страницы игрока. Формат страницы не
+    подтверждён: ищем 'Номер ... цифры'; при неудаче печатаем окно
+    в лог и возвращаем None — имя уйдёт в пост без номера."""
+    if not url:
+        return None
+    if url in _num_cache:
+        return _num_cache[url]
+    num = None
+    md = bot.jina(url)
+    if md:
+        m = re.search(r"[Нн]омер[^0-9\n]{0,20}(\d{1,2})", md)
+        if m:
+            num = int(m.group(1))
+        else:
+            i = md.lower().find("номер")
+            print("Номер игрока не распознан (для отладки):", url,
+                  "окно:", (md[max(0, i - 80): i + 300]
+                            .replace("\n", " ¶ ") if i >= 0
+                            else md[:300]))
+    _num_cache[url] = num
+    return num
 
 
 def parse_players(team_id):
     """Ростовка со страницы заявки (полный HTML — маркдаун теряет
-    колонку с номером). Формат строки подтверждён прогоном:
+    числовые колонки). Формат строки подтверждён прогоном:
     # | Амплуа | Имя Фамилия | дата рождения | И Г П ЖК КК
-    (прочерк = нет данных). Дата рождения после имени отсекает
-    строки сайдбара — у них её нет."""
+    (прочерк = нет данных). Ячейки берём и из <th>, и из <td> —
+    колонка '#' может быть заголовочной. Дата рождения после имени
+    отсекает строки сайдбара — у них её нет."""
     if not team_id:
         return []
     app_url = ("https://ollf.ru/tournament/" + TOURN_ID
@@ -183,9 +209,10 @@ def parse_players(team_id):
         print("Заявка: HTML не скачался")
         return []
     out = []
-    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I):
+    raw_rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
+    for tr in raw_rows:
         cells = [re.sub(r"\s+", " ", bot.strip_tags(c)).strip()
-                 for c in re.findall(r"<td[^>]*>(.*?)</td>", tr,
+                 for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr,
                                      re.S | re.I)]
         if len(cells) < 5:
             continue
@@ -197,9 +224,9 @@ def parse_players(team_id):
                    if re.match(r"\d{2}\.\d{2}\.\d{4}", cells[i])), None)
         if bi is None:
             continue
-        nums_before = [c for c in cells[:ni]
+        nums_before = [int(c) for c in cells[:ni]
                        if re.fullmatch(r"\d{1,3}", c)]
-        num = int(nums_before[-1]) if nums_before else None
+        num = nums_before[-1] if nums_before else None
         vals = []
         for c in cells[bi + 1:]:
             if re.fullmatch(r"\d{1,3}", c):
@@ -210,24 +237,40 @@ def parse_players(team_id):
                 break
         if not vals:
             continue
-        g = vals[1] if len(vals) > 1 and vals[1] is not None else 0
-        a = vals[2] if len(vals) > 2 and vals[2] is not None else 0
+        pm = re.search(r"player/(\d+)", tr)
         out.append({"num": num, "name": cells[ni],
-                    "games": vals[0] or 0, "g": g, "a": a})
+                    "games": vals[0] or 0,
+                    "g": vals[1] if len(vals) > 1
+                    and vals[1] is not None else 0,
+                    "a": vals[2] if len(vals) > 2
+                    and vals[2] is not None else 0,
+                    "url": ("https://ollf.ru/player/" + pm.group(1))
+                    if pm else None})
         print("Игрок:", ("№" + str(num)) if num is not None else "№?",
-              cells[ni], "| И:", vals[0], "Г:", vals[1], "П:", vals[2],
-              "| ячейки:", cells[:10])
+              cells[ni], "| И:", vals[0], "Г:", vals[1], "П:", vals[2])
+    # Эвристика: если чисел до имени образуют сплошную 1,2,3... —
+    # это индексы строк таблицы, а не игровые номера
+    seq = [p["num"] for p in out if p["num"] is not None]
+    if len(seq) >= 5 and seq == list(range(1, len(seq) + 1)):
+        print("Числа в колонке '#' — индексы строк, не номера: "
+              "сбрасываем, номер доберём со страниц игроков")
+        for p in out:
+            p["num"] = None
     if not out:
         print("Заявка: ростовка не распознана (для отладки). Фрагмент:")
         i = html.find("Дата рождения")
         print(html[i: i + 1200])
+    elif all(p["num"] is None for p in out):
+        print("Номера в ростовке не найдены (для отладки). "
+              "Первая строка целиком:", raw_rows[0][:600])
     return out
 
 
 def key_players_block(team_id):
     """Блок «Ключевые игроки соперника»: топ-3 бомбардиров, топ-3
-    ассистентов, топ-3 по гол+пас — с номерами. Блок опускается,
-    если парсер не собрал ни одного игрока со статистикой."""
+    ассистентов, топ-3 по гол+пас — с номерами, если они найдены
+    (в ростовке или на страницах игроков). Имя без номера — без
+    приставки «№», блок всё равно публикуется."""
     players = [p for p in parse_players(team_id)
                if (p["g"] or p["a"]) and p["games"]]
     if not players:
@@ -235,13 +278,18 @@ def key_players_block(team_id):
         return ""
 
     def tag(p):
-        n = ("№" + str(p["num"])) if p["num"] is not None else "№?"
-        return n + " <b>" + bot.esc(p["name"]) + "</b>"
+        n = ("№" + str(p["num"]) + " ") if p["num"] is not None else ""
+        return n + "<b>" + bot.esc(p["name"]) + "</b>"
 
     scorers = sorted(players, key=lambda p: (-p["g"], -p["a"]))[:3]
     assists = sorted(players, key=lambda p: (-p["a"], -p["g"]))[:3]
     combo = sorted(players,
                    key=lambda p: (-(p["g"] + p["a"]), -p["g"]))[:3]
+    # Номера: добираем со страниц игроков только для тех, кто попал
+    # в топы (не гоняем запросы по всей ростовке)
+    for p in {id(q): q for q in scorers + assists + combo}.values():
+        if p["num"] is None and p.get("url"):
+            p["num"] = player_number(p["url"])
     lines = ["\n🥇 <b>КЛЮЧЕВЫЕ ИГРОКИ СОПЕРНИКА</b>\n\n"]
     lines.append("⚽ Бомбардиры: " + ", ".join(
         tag(p) + " — " + str(p["g"]) for p in scorers) + "\n")
