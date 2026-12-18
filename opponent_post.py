@@ -4,8 +4,9 @@ bot.py не изменяется: загрузчики, парсеры и send()
 через import bot. Режим задаётся окружением:
   prod      — пост уходит в CHANNEL_2 + CHANNEL_3 (маршруты bot.py);
   test_log  — только лог (ручная отладка парсеров).
-Состояние хранится в собственном файле opponent_state.json —
-пост уходит один раз на каждый матч (флаг пишется только в prod)."""
+Состояние: opponent_state.json (флаг отправки, только prod) и
+player_numbers.json (база игровых номеров — заполняется из протоколов
+и сохраняется для будущих прогонов, экономит запросы к Jina)."""
 
 import os
 import re
@@ -19,8 +20,9 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.3 (18.12.2026)"
+VERSION = "opponent-1.5 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
+NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
 FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
 
@@ -38,6 +40,24 @@ def save_own(s):
         json.dump(s, f)
 
 
+def load_numbers():
+    """Ручная база номеров: {'Имя Фамилия': номер}. Наполняется
+    из протоколов матчей и может правиться руками."""
+    try:
+        with open(NUMBERS_FILE) as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_numbers(d):
+    try:
+        with open(NUMBERS_FILE, "w") as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception:
+        print("Не удалось сохранить базу номеров:", NUMBERS_FILE)
+
+
 def num_str(x):
     """Число с русской десятичной запятой: 3.2 -> '3,2'."""
     return format(x, ".1f").replace(".", ",")
@@ -48,7 +68,8 @@ def team_results(cal_md, name, today, limit=5):
     самой строки матча — ячейка-ссылка '[A - B](match_url)'; рядом
     в календаре живут таблицы МЗ-МП, и поиск по контексту выдавал
     чужие цифры. Соперник — по team-ссылкам той же строки: первая
-    в строке — хозяин."""
+    в строке — хозяин. Сохраняем и ссылку на матч — она нужна для
+    протоколов."""
     out = []
     tk = (today.year, today.month, today.day)
     lines = cal_md.splitlines()
@@ -61,6 +82,7 @@ def team_results(cal_md, name, today, limit=5):
         sm = re.search(r"\[(\d{1,2})\s*[-–—]\s*(\d{1,2})\]\(", s)
         if not sm or int(sm.group(1)) > 30 or int(sm.group(2)) > 30:
             continue
+        um = re.search(r"\(https://ollf\.ru/match/(\d+)\)", s)
         teams = bot.PAT_TEAM.findall(s)
         if name not in teams or len(teams) < 2:
             continue
@@ -79,7 +101,9 @@ def team_results(cal_md, name, today, limit=5):
         out.append({"date": date, "mine": mine, "his": his,
                     "res": "В" if mine > his else
                            ("П" if mine < his else "Н"),
-                    "other": other})
+                    "other": other,
+                    "url": ("https://ollf.ru/match/" + um.group(1))
+                    if um else None})
     return out[-limit:]
 
 
@@ -166,40 +190,52 @@ def dossier(team_id):
     return None
 
 
-_num_cache = {}
-
-
-def player_number(url):
-    """Игровой номер со страницы игрока. Формат страницы не
-    подтверждён: ищем 'Номер ... цифры'; при неудаче печатаем окно
-    в лог и возвращаем None — имя уйдёт в пост без номера."""
-    if not url:
-        return None
-    if url in _num_cache:
-        return _num_cache[url]
-    num = None
-    md = bot.jina(url)
-    if md:
-        m = re.search(r"[Нн]омер[^0-9\n]{0,20}(\d{1,2})", md)
-        if m:
-            num = int(m.group(1))
-        else:
-            i = md.lower().find("номер")
-            print("Номер игрока не распознан (для отладки):", url,
-                  "окно:", (md[max(0, i - 80): i + 300]
-                            .replace("\n", " ¶ ") if i >= 0
-                            else md[:300]))
-    _num_cache[url] = num
-    return num
+def protocol_numbers(match_url, names):
+    """Номера игроков из протокола матча '?active=protocol'. В строке
+    старта номер прилегает к имени: слева ('16 Бекенов Станислав') или
+    справа ('Орлов Сергей 16'). Числа событий ('x2') отсекаются —
+    они не прилегают к имени. Черновой парсер: формат подтверждаем
+    ручным прогоном test_log."""
+    if not match_url or not names:
+        return {}
+    md = bot.jina(match_url + "?active=protocol")
+    if not md:
+        return {}
+    res = {}
+    for raw in md.splitlines():
+        s = raw.strip().replace("|", " ")
+        for name in names:
+            if name in res or name not in s:
+                continue
+            pos = s.find(name)
+            num = None
+            pre = re.search(r"(\d{1,2})\s*$", s[:pos])
+            if pre:
+                num = int(pre.group(1))
+            else:
+                post = re.search(
+                    r"^\s*(?:\([Кк]\)\s*)?(\d{1,2})\b",
+                    s[pos + len(name):])
+                if post:
+                    num = int(post.group(1))
+            if num is not None:
+                res[name] = num
+                print("Номер из протокола:", name, "->", num,
+                      "| строка:", s[:140])
+    if not res:
+        print("Протокол", match_url, ": номера не найдены "
+              "(для отладки), окно:",
+              md[:600].replace("\n", " ¶ "))
+    return res
 
 
 def parse_players(team_id):
     """Ростовка со страницы заявки (полный HTML — маркдаун теряет
     числовые колонки). Формат строки подтверждён прогоном:
     # | Амплуа | Имя Фамилия | дата рождения | И Г П ЖК КК
-    (прочерк = нет данных). Ячейки берём и из <th>, и из <td> —
-    колонка '#' может быть заголовочной. Дата рождения после имени
-    отсекает строки сайдбара — у них её нет."""
+    (прочерк = нет данных). Дата рождения после имени отсекает
+    строки сайдбара — у них её нет. Колонка '#' в заявке ОЛЛФ пустая,
+    номера добираются из протоколов и ручной базы."""
     if not team_id:
         return []
     app_url = ("https://ollf.ru/tournament/" + TOURN_ID
@@ -209,8 +245,7 @@ def parse_players(team_id):
         print("Заявка: HTML не скачался")
         return []
     out = []
-    raw_rows = re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I)
-    for tr in raw_rows:
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I):
         cells = [re.sub(r"\s+", " ", bot.strip_tags(c)).strip()
                  for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr,
                                      re.S | re.I)]
@@ -224,9 +259,6 @@ def parse_players(team_id):
                    if re.match(r"\d{2}\.\d{2}\.\d{4}", cells[i])), None)
         if bi is None:
             continue
-        nums_before = [int(c) for c in cells[:ni]
-                       if re.fullmatch(r"\d{1,3}", c)]
-        num = nums_before[-1] if nums_before else None
         vals = []
         for c in cells[bi + 1:]:
             if re.fullmatch(r"\d{1,3}", c):
@@ -237,40 +269,28 @@ def parse_players(team_id):
                 break
         if not vals:
             continue
-        pm = re.search(r"player/(\d+)", tr)
-        out.append({"num": num, "name": cells[ni],
+        out.append({"num": None, "name": cells[ni],
                     "games": vals[0] or 0,
                     "g": vals[1] if len(vals) > 1
                     and vals[1] is not None else 0,
                     "a": vals[2] if len(vals) > 2
-                    and vals[2] is not None else 0,
-                    "url": ("https://ollf.ru/player/" + pm.group(1))
-                    if pm else None})
-        print("Игрок:", ("№" + str(num)) if num is not None else "№?",
-              cells[ni], "| И:", vals[0], "Г:", vals[1], "П:", vals[2])
-    # Эвристика: если чисел до имени образуют сплошную 1,2,3... —
-    # это индексы строк таблицы, а не игровые номера
-    seq = [p["num"] for p in out if p["num"] is not None]
-    if len(seq) >= 5 and seq == list(range(1, len(seq) + 1)):
-        print("Числа в колонке '#' — индексы строк, не номера: "
-              "сбрасываем, номер доберём со страниц игроков")
-        for p in out:
-            p["num"] = None
+                    and vals[2] is not None else 0})
+        print("Игрок:", cells[ni], "| И:", vals[0], "Г:", vals[1],
+              "П:", vals[2])
     if not out:
         print("Заявка: ростовка не распознана (для отладки). Фрагмент:")
         i = html.find("Дата рождения")
         print(html[i: i + 1200])
-    elif all(p["num"] is None for p in out):
-        print("Номера в ростовке не найдены (для отладки). "
-              "Первая строка целиком:", raw_rows[0][:600])
     return out
 
 
-def key_players_block(team_id):
+def key_players_block(team_id, cal_rows):
     """Блок «Ключевые игроки соперника»: топ-3 бомбардиров, топ-3
-    ассистентов, топ-3 по гол+пас — с номерами, если они найдены
-    (в ростовке или на страницах игроков). Имя без номера — без
-    приставки «№», блок всё равно публикуется."""
+    ассистентов, топ-3 по гол+пас. Номера: 1) ручная база
+    player_numbers.json, 2) протоколы последних матчей соперника —
+    свежие первыми, максимум 3 загрузки; найденное сохраняется
+    в базу для будущих прогонов. Имя без номера идёт без приставки,
+    блок всё равно публикуется."""
     players = [p for p in parse_players(team_id)
                if (p["g"] or p["a"]) and p["games"]]
     if not players:
@@ -285,11 +305,32 @@ def key_players_block(team_id):
     assists = sorted(players, key=lambda p: (-p["a"], -p["g"]))[:3]
     combo = sorted(players,
                    key=lambda p: (-(p["g"] + p["a"]), -p["g"]))[:3]
-    # Номера: добираем со страниц игроков только для тех, кто попал
-    # в топы (не гоняем запросы по всей ростовке)
-    for p in {id(q): q for q in scorers + assists + combo}.values():
-        if p["num"] is None and p.get("url"):
-            p["num"] = player_number(p["url"])
+    manual = load_numbers()
+    for p in players:
+        if p["num"] is None and p["name"] in manual:
+            p["num"] = manual[p["name"]]
+    need = []
+    for p in scorers + assists + combo:
+        if p["num"] is None and p["name"] not in need:
+            need.append(p["name"])
+    found = {}
+    if need and cal_rows:
+        for r in reversed(cal_rows):
+            if not need or not r.get("url"):
+                continue
+            nums = protocol_numbers(r["url"], need)
+            for n, v in nums.items():
+                found[n] = v
+                need.remove(n)
+            if not need:
+                break
+    if found:
+        manual.update(found)
+        save_numbers(manual)
+        print("База номеров обновлена:", found)
+    for p in players:
+        if p["num"] is None and p["name"] in manual:
+            p["num"] = manual[p["name"]]
     lines = ["\n🥇 <b>КЛЮЧЕВЫЕ ИГРОКИ СОПЕРНИКА</b>\n\n"]
     lines.append("⚽ Бомбардиры: " + ", ".join(
         tag(p) + " — " + str(p["g"]) for p in scorers) + "\n")
@@ -341,6 +382,8 @@ def build_post(match_url, cal_md=""):
     bot.OUR_IS_HOME = bot.OUR_KEY in t1.upper()
     ids = bot.parse_team_ids(md)
     opp_id = ids.get(opp_team)
+    cal_rows = team_results(cal_md, opp_team, datetime.now(bot.MSK).date()) \
+        if cal_md else []
     body = ["🎯 <b>СОПЕРНИК НЕДЕЛИ — «" + bot.esc(opp_team) + "»</b>\n\n"]
     # Статус соперника: standings + форма + средние
     try:
@@ -349,26 +392,20 @@ def build_post(match_url, cal_md=""):
         if opp_team in stand and our_team in stand:
             o = dict(stand[opp_team])
             o["name"] = opp_team
-            cal_rows = team_results(cal_md, opp_team,
-                                    datetime.now(bot.MSK).date()) \
-                if cal_md else []
             body.append(status_block(o, stand[our_team], cal_rows))
     except Exception:
         print("Пост соперника: статус не собран (продолжаем):")
         print(traceback.format_exc())
     # Последние матчи соперника
     try:
-        if cal_md:
-            rows = team_results(cal_md, opp_team,
-                                datetime.now(bot.MSK).date())
-            if rows:
-                body.append("\n📈 <b>ПОСЛЕДНИЕ МАТЧИ СОПЕРНИКА</b>\n\n")
-                for r in rows:
-                    body.append("• " + str(r["date"][2]) + "."
-                                + format(r["date"][1], "02d") + " — "
-                                + str(r["mine"]) + ":" + str(r["his"])
-                                + " (" + r["res"] + ", "
-                                + bot.esc(r["other"]) + ")\n")
+        if cal_rows:
+            body.append("\n📈 <b>ПОСЛЕДНИЕ МАТЧИ СОПЕРНИКА</b>\n\n")
+            for r in cal_rows:
+                body.append("• " + str(r["date"][2]) + "."
+                            + format(r["date"][1], "02d") + " — "
+                            + str(r["mine"]) + ":" + str(r["his"])
+                            + " (" + r["res"] + ", "
+                            + bot.esc(r["other"]) + ")\n")
     except Exception:
         print("Пост соперника: последние матчи не собраны (продолжаем)")
     # Личные встречи или дебют
@@ -392,9 +429,9 @@ def build_post(match_url, cal_md=""):
                         "Дебют — встречаемся впервые!\n")
     except Exception:
         print("Пост соперника: история не собрана (продолжаем)")
-    # Ключевые игроки соперника: ростовка из полного HTML
+    # Ключевые игроки соперника: номера из базы и протоколов
     try:
-        body.append(key_players_block(opp_id))
+        body.append(key_players_block(opp_id, cal_rows))
     except Exception:
         print("Пост соперника: игроки не собраны (продолжаем):")
         print(traceback.format_exc())
@@ -404,7 +441,7 @@ def build_post(match_url, cal_md=""):
         if d:
             rate = d["yc"] / max(1, d["games"])
             if rate >= 0.4:
-                manner = "играют жёстко — карточки для них обычное дело"
+                manner = "играют жёстко, карточки для них обычное дело"
             elif rate >= 0.2:
                 manner = "умеренно жёсткая манера игры"
             else:
