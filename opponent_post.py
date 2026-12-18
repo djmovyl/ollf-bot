@@ -22,7 +22,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.19 (19.12.2026)"
+VERSION = "opponent-1.21 (19.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -376,74 +376,6 @@ def team_stats(team_id):
     return res
 
 
-def standings_extra(tmd, team_name):
-    """Расширенная строка команды из турнирной таблицы: И В Н П МЗ МП.
-    Нужна для досье сезона: таблица считает ТОЛЬКО матчи текущего
-    чемпионата (у Детройта 9, тогда как /stats — все 10, включая
-    матчи вне турнира). Шапка ищется по ячейкам-заголовкам И/В/Н/П,
-    строка команды — по вхождению имени в ячейку. Контроль сходимости:
-    В + Н + П = И. None — не распозналось (досье сезона падает на
-    запасной путь из /stats с сообщением в лог)."""
-    if not tmd:
-        return None
-    cells_per_row = []
-    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", tmd, re.S | re.I):
-        cells_per_row.append(
-            [re.sub(r"\s+", " ", bot.strip_tags(c)).strip()
-             for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr,
-                                 re.S | re.I)])
-    header_idx = None
-    for idx, cells in enumerate(cells_per_row):
-        low = [c.lower() for c in cells]
-        if "и" in low and "в" in low and "п" in low:
-            # Исключаем шапку статистики игрока (И Г П без 'Н')
-            if "н" in low:
-                header_idx = idx
-                break
-    if header_idx is None:
-        print("Досье сезона: шапка турнирной таблицы не найдена")
-        return None
-    h = [c.lower() for c in cells_per_row[header_idx]]
-
-    def col_of(tokens):
-        for i, c in enumerate(h):
-            if c in tokens:
-                return i
-        return None
-
-    ci = {"g": col_of(("и",)), "w": col_of(("в",)),
-          "d": col_of(("н",)), "l": col_of(("п",)),
-          "gf": col_of(("мз", "гз")), "ga": col_of(("мп", "гп"))}
-    if None in ci.values():
-        print("Досье сезона: колонки не распознаны, шапка:",
-              cells_per_row[header_idx][:12])
-        return None
-    for cells in cells_per_row[header_idx + 1:]:
-        if team_name not in cells:
-            continue
-
-        def val(k):
-            i = ci[k]
-            if i >= len(cells):
-                return None
-            c = cells[i]
-            return int(c) if re.fullmatch(r"\d{1,3}", c) else None
-
-        g, w, d, l = val("g"), val("w"), val("d"), val("l")
-        gf, ga = val("gf"), val("ga")
-        if None in (g, w, d, l, gf, ga):
-            print("Досье сезона: строка команды без чисел:", cells[:12])
-            continue
-        if w + d + l != g:
-            print("Досье сезона: контроль не сошёлся:", cells[:12])
-            continue
-        return {"games": g, "wins": w, "draws": d, "losses": l,
-                "gf": gf, "ga": ga}
-    print("Досье сезона: строка команды", team_name,
-          "в таблице не найдена")
-    return None
-
-
 def protocol_numbers(match_url, names, team_id=None):
     """Номера игроков из протокола матча '?active=protocol'. Протокол —
     не таблица, а список <li class="protocol__item">: номер в спане
@@ -624,32 +556,30 @@ def status_block(opp_row, our_row, form_rows):
     return s
 
 
-def season_dossier_block(d):
-    """Досье за текущий сезон: ТОЛЬКО матчи чемпионата (данные
-    турнирной таблицы; /stats считает больше — например, у Детройта
-    10 против 9 в группе). Карточки здесь намеренно не показываем:
-    в турнирной таблице их нет, а смешивать два источника в одном
-    блоке не хочется."""
-    wr = round(100 * d["wins"] / max(1, d["games"]))
-    return ("🛡 <b>ДОСЬЕ СОПЕРНИКА (текущий сезон)</b>\n\n"
-            + str(d["games"]) + " "
-            + bot.plural(d["games"], "матч", "матча", "матчей")
-            + ": побед " + str(d["wins"]) + " (" + str(wr) + "%), ничьих "
-            + str(d["draws"]) + ", поражений " + str(d["losses"])
-            + "\nСредний счёт за игру: "
-            + num_str(d["gf"] / max(1, d["games"])) + ":"
-            + num_str(d["ga"] / max(1, d["games"])))
-
-
-def alltime_dossier_block(d):
-    """Досье «всё время в лиге»: только масштаб истории — матчи,
-    победы, ничьи, поражения. Средний счёт и карточки здесь излишни."""
-    wr = round(100 * d["wins"] / max(1, d["games"]))
-    return ("🏛 <b>ДОСЬЕ СОПЕРНИКА — ВСЁ ВРЕМЯ В ЛИГЕ</b>\n\n"
-            + str(d["games"]) + " "
-            + bot.plural(d["games"], "матч", "матча", "матчей")
-            + ": побед " + str(d["wins"]) + " (" + str(wr) + "%), ничьих "
-            + str(d["draws"]) + ", поражений " + str(d["losses"]))
+def dossier_block(ds, dall):
+    """Единое досье: сезон (матчи, результативность, карточки) из
+    /stats одним блоком, «За всё время» — итоговой строкой внизу
+    без отдельного заголовка."""
+    wr = round(100 * ds["wins"] / max(1, ds["games"]))
+    s = ("🛡 <b>ДОСЬЕ СОПЕРНИКА (текущий сезон)</b>\n\n"
+         + str(ds["games"]) + " "
+         + bot.plural(ds["games"], "матч", "матча", "матчей")
+         + ": побед " + str(ds["wins"]) + " (" + str(wr) + "%), ничьих "
+         + str(ds["draws"]) + ", поражений " + str(ds["losses"])
+         + "\nСредний счёт за игру: "
+         + num_str(ds["gf"] / max(1, ds["games"])) + ":"
+         + num_str(ds["ga"] / max(1, ds["games"]))
+         + "\nДисциплина: " + str(ds["yc"]) + " ЖК, "
+         + str(ds["rc"]) + " КК")
+    if dall:
+        wr_all = round(100 * dall["wins"] / max(1, dall["games"]))
+        s += ("\n\nЗа всё время: "
+              + str(dall["games"]) + " "
+              + bot.plural(dall["games"], "матч", "матча", "матчей")
+              + " — побед " + str(dall["wins"]) + " (" + str(wr_all)
+              + "%), ничьих " + str(dall["draws"]) + ", поражений "
+              + str(dall["losses"]))
+    return s
 
 
 def build_post(match_url, cal_md=""):
@@ -669,18 +599,11 @@ def build_post(match_url, cal_md=""):
     cal_rows = team_results(cal_md, opp_team,
                             datetime.now(bot.MSK).date()) \
         if cal_md else []
-    # Турнирные таблицы нужны и «Статусу», и досье сезона — качаем
-    # один раз, а не в каждом блоке
-    tmd = None
-    try:
-        tmd = bot.tables_text()
-    except Exception:
-        print("Пост соперника: таблицы не скачались (продолжаем):")
-        print(traceback.format_exc())
     blocks = ["🎯 <b>СОПЕРНИК НЕДЕЛИ — «" + bot.esc(opp_team)
               + "»</b>"]
     # Статус соперника: standings + форма + средние
     try:
+        tmd = bot.tables_text()
         stand = bot.parse_standings(tmd, t1, t2) if tmd else {}
         if opp_team in stand and our_team in stand:
             o = dict(stand[opp_team])
@@ -726,20 +649,13 @@ def build_post(match_url, cal_md=""):
     except Exception:
         print("Пост соперника: игроки не собраны (продолжаем):")
         print(traceback.format_exc())
-    # Досье соперника: сезон — из турнирной таблицы (только чемпионат),
-    # при сбое — запасной путь из /stats (все матчи сезона, с
-    # сообщением в лог); всё время — из /stats
+    # Досье соперника: сезон с карточками и всё время — из /stats,
+    # единым блоком без второго заголовка
     try:
         ds = team_stats(opp_id)
-        row = standings_extra(tmd, opp_team) if tmd else None
-        if row:
-            blocks.append(season_dossier_block(row))
-        elif ds.get("season"):
-            print("Досье сезона: standings не распознаны — досье по "
-                  "/stats (все матчи сезона)")
-            blocks.append(season_dossier_block(ds["season"]))
-        if ds.get("all"):
-            blocks.append(alltime_dossier_block(ds["all"]))
+        if ds.get("season") or ds.get("all"):
+            blocks.append(dossier_block(ds.get("season"),
+                                        ds.get("all")))
     except Exception:
         print("Пост соперника: досье не собрано (продолжаем):")
         print(traceback.format_exc())
