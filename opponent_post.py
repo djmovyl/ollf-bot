@@ -20,7 +20,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.12 (18.12.2026)"
+VERSION = "opponent-1.13 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
@@ -28,6 +28,9 @@ FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
 # Как нашу команду пишут в старых матчах: полное имя и бывшее «АйТи».
 # В нижнем регистре — сверяемся вхождением в строку истории
 OUR_ALIASES = ("itprovider", "айти")
+# Собственная регулярка маркдаун-ссылок для истории: не зависим от
+# PAT_LINK из bot.py (его поведение на этих строках не подтверждено)
+LINK_RE = re.compile(r"!?\[([^\]]+)\]\([^)]*\)")
 
 
 def load_own():
@@ -39,8 +42,6 @@ def load_own():
 
 
 def save_own(s):
-    with open(OWN_STATE) as f:
-        pass
     with open(OWN_STATE, "w") as f:
         json.dump(s, f)
 
@@ -57,7 +58,7 @@ def load_numbers():
 
 def save_numbers(d):
     try:
-        with open(NUMBERS_FILE) as f:
+        with open(NUMBERS_FILE, "w") as f:
             json.dump(d, f, ensure_ascii=False)
     except Exception:
         print("Не удалось сохранить базу номеров:", NUMBERS_FILE)
@@ -122,12 +123,14 @@ def h2h_info(match_url, our_team):
     приклеивается к ближайшей строке матча (не далее 6 строк —
     защита от протухшей даты). В строках истории команды могут
     писаться короткими именами ('АйТи') — сверяемся по OUR_ALIASES
-    и по словам имени соперника. Хвосты строки ('Кубок Старз,
-    Чемпионат') обрезаем по маркерам названия турнира. Заглушка
-    анти-бота (короткий ответ) добирается повторными запросами.
-    Возвращает: None — блока истории нет вовсе (дебют); {'rows': []}
-    — блок есть, но не докачался/не распознался (блок опускается,
-    не 'Дебют')."""
+    и по словам имени соперника. Ссылки чистим собственной LINK_RE,
+    а не PAT_LINK — поведение последнего на этих строках не
+    подтверждено и было под подозрением. Хвосты строки ('Кубок
+    Старз, Чемпионат') обрезаем по маркерам названия турнира.
+    Заглушка анти-бота (короткий ответ) добирается повторными
+    запросами. Возвращает: None — блока истории нет вовсе (дебют);
+    {'rows': []} — блок есть, но не докачался/не распознался (блок
+    опускается, не 'Дебют')."""
     url = match_url + "?active=history"
 
     def stub(x):
@@ -169,7 +172,7 @@ def h2h_info(match_url, our_team):
     pending = ""
     pending_age = 0
     for line in zone.splitlines():
-        s = bot.PAT_LINK.sub(lambda m: m.group(1), line.strip())
+        s = LINK_RE.sub(lambda m: m.group(1), line.strip())
         s = re.sub(r"^\*+\s*", "", s)
         if "|" in s:
             s = s.replace("|", " ").strip()
@@ -201,8 +204,16 @@ def h2h_info(match_url, our_team):
             pending = ""
     if not rows:
         print("Личные встречи: блок найден, строки не распознаны "
-              "(для отладки), окно:",
-              zone[:600].replace("\n", " ¶ "))
+              "(для отладки). Обработанные строки блока:")
+        shown = 0
+        for line in zone.splitlines():
+            p = LINK_RE.sub(lambda m: m.group(1), line.strip())
+            p = re.sub(r"^\*+\s*", "", p).strip()
+            if p:
+                print("  |", p[:120])
+                shown += 1
+            if shown >= 30:
+                break
     return {"rows": rows}
 
 
