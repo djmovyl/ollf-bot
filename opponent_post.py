@@ -20,7 +20,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.5 (18.12.2026)"
+VERSION = "opponent-1.6 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
@@ -155,77 +155,101 @@ def h2h_info(match_url, our_team):
     return res
 
 
-def dossier(team_id):
-    """Досье команды со страницы статистики: строка ТЕКУЩЕГО сезона
-    ('Сезон <год>'). Числа берём из той же строки после метки года:
-    И В ВО ВПн Н ППн ПО П МЗ МП ЖК КК (хвостовую колонку минут
-    игнорируем). Контроль сходимости: победы + ничьи + поражения =
-    матчи. Если строки текущего сезона нет — блок опускается."""
+def team_stats(team_id):
+    """Статистика команды со страницы /stats — две строки за ОДИН
+    запрос: текущий сезон ('Сезон <год>') и всё время в лиге
+    ('ЗА ВСЕ ВРЕМЯ'). Колонки: И В ВО ВПн Н ППн ПО П МЗ МП ЖК КК
+    (хвостовую колонку минут игнорируем). Контроль сходимости:
+    победы + ничьи + поражения = матчи."""
     if not team_id:
-        return None
+        return {}
     md = bot.jina("https://ollf.ru/team/" + str(team_id) + "/stats")
     if not md:
-        return None
+        return {}
+    res = {}
     year = str(datetime.now(bot.MSK).year)
     for line in md.splitlines():
-        if "сезон" not in line.lower() or year not in line:
+        low = line.lower()
+        label = None
+        if "сезон" in low and year in line:
+            label = year
+        elif "за все время" in low:
+            label = "все время"
+        if not label:
             continue
-        # Числа — только после метки года в ЭТОЙ строке, иначе в
-        # захват попадёт индекс строки или id сезона из ссылки
-        tail = line.split(year, 1)[1]
+        tail = line.split(label, 1)[1]
+        # Ссылки выпадашки ('[Сезон 2026](...?season_id=...)') чисел
+        # после метки не дают — отсекаются проверкой длины
         nums = [int(x) for x in re.findall(r"\d{1,4}", tail)]
         if len(nums) < 12:
             continue
         g, w1, w2, w3, dr, l1, l2, l3, gf, ga, yc, rc = nums[:12]
         wins, losses = w1 + w2 + w3, l1 + l2 + l3
-        if wins + dr + losses == g:
-            return {"games": g, "wins": wins, "draws": dr,
-                    "losses": losses, "gf": gf, "ga": ga,
-                    "yc": yc, "rc": rc}
-        print("Досье: контроль не сошёлся (для отладки), строка:",
-              line[:200])
-    idx = md.find("Сезон")
-    print("Досье: строка сезона", year, "не найдена (для отладки), "
-          "окно:", md[max(0, idx - 100): idx + 500].replace("\n", " ¶ "))
-    return None
+        if wins + dr + losses != g:
+            print("Статистика: контроль не сошёлся (для отладки), "
+                  "строка:", line[:200])
+            continue
+        d = {"games": g, "wins": wins, "draws": dr, "losses": losses,
+             "gf": gf, "ga": ga, "yc": yc, "rc": rc}
+        if label == year:
+            res["season"] = d
+        else:
+            res["all"] = d
+        if "season" in res and "all" in res:
+            break
+    if not res:
+        idx = md.find("Сезон")
+        print("Статистика: строки не распознаны (для отладки), окно:",
+              md[max(0, idx - 100): idx + 500].replace("\n", " ¶ "))
+    return res
 
 
 def protocol_numbers(match_url, names):
-    """Номера игроков из протокола матча '?active=protocol'. В строке
-    старта номер прилегает к имени: слева ('16 Бекенов Станислав') или
-    справа ('Орлов Сергей 16'). Числа событий ('x2') отсекаются —
-    они не прилегают к имени. Черновой парсер: формат подтверждаем
-    ручным прогоном test_log."""
+    """Номера игроков из протокола матча '?active=protocol'. Берём
+    ПОЛНЫЙ HTML (маркдаун Jina переставляет строки стартовых составов
+    и разрывает пары 'номер — имя'). В строке состава номер прилегает
+    к имени: слева ('16 Бекенов Станислав') или справа ('Орлов
+    Сергей 16', возможно с '(К)' между). Черновой парсер: формат
+    подтверждаем ручным прогоном test_log."""
     if not match_url or not names:
         return {}
-    md = bot.jina(match_url + "?active=protocol")
-    if not md:
+    html = bot.jina_full_html(match_url + "?active=protocol")
+    if not html:
         return {}
     res = {}
-    for raw in md.splitlines():
-        s = raw.strip().replace("|", " ")
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S | re.I):
+        cells = [re.sub(r"\s+", " ", bot.strip_tags(c)).strip()
+                 for c in re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr,
+                                     re.S | re.I)]
+        row_text = " ".join(c for c in cells if c)
         for name in names:
-            if name in res or name not in s:
+            if name in res or name not in row_text:
                 continue
-            pos = s.find(name)
+            pos = row_text.find(name)
             num = None
-            pre = re.search(r"(\d{1,2})\s*$", s[:pos])
+            # Номер слева от имени (возможно, с '(К)' между)
+            pre = re.search(r"(\d{1,2})\s*(?:\([Кк]\)\s*)?$",
+                            row_text[:pos])
             if pre:
                 num = int(pre.group(1))
             else:
+                # Номер справа от имени
                 post = re.search(
                     r"^\s*(?:\([Кк]\)\s*)?(\d{1,2})\b",
-                    s[pos + len(name):])
+                    row_text[pos + len(name):])
                 if post:
                     num = int(post.group(1))
             if num is not None:
                 res[name] = num
                 print("Номер из протокола:", name, "->", num,
-                      "| строка:", s[:140])
+                      "| строка:", row_text[:140])
     if not res:
+        i = html.lower().find("составы")
+        if i < 0:
+            i = html.lower().find("протокол")
         print("Протокол", match_url, ": номера не найдены "
               "(для отладки), окно:",
-              md[:600].replace("\n", " ¶ "))
+              html[max(0, i - 100): i + 1500].replace("\n", " ¶ "))
     return res
 
 
@@ -315,9 +339,11 @@ def key_players_block(team_id, cal_rows):
             need.append(p["name"])
     found = {}
     if need and cal_rows:
+        fetched = 0
         for r in reversed(cal_rows):
-            if not need or not r.get("url"):
+            if not need or fetched >= 3 or not r.get("url"):
                 continue
+            fetched += 1
             nums = protocol_numbers(r["url"], need)
             for n, v in nums.items():
                 found[n] = v
@@ -331,14 +357,14 @@ def key_players_block(team_id, cal_rows):
     for p in players:
         if p["num"] is None and p["name"] in manual:
             p["num"] = manual[p["name"]]
-    lines = ["\n🥇 <b>КЛЮЧЕВЫЕ ИГРОКИ СОПЕРНИКА</b>\n\n"]
-    lines.append("⚽ Бомбардиры: " + ", ".join(
-        tag(p) + " — " + str(p["g"]) for p in scorers) + "\n")
-    lines.append("🎯 Ассистенты: " + ", ".join(
-        tag(p) + " — " + str(p["a"]) for p in assists) + "\n")
-    lines.append("⚡ Гол+пас: " + ", ".join(
-        tag(p) + " — " + str(p["g"] + p["a"]) for p in combo) + "\n")
-    return "".join(lines)
+    text = ("🥇 <b>КЛЮЧЕВЫЕ ИГРОКИ СОПЕРНИКА</b>\n\n"
+            "⚽ Бомбардиры: " + ", ".join(
+                tag(p) + " — " + str(p["g"]) for p in scorers) + "\n"
+            "🎯 Ассистенты: " + ", ".join(
+                tag(p) + " — " + str(p["a"]) for p in assists) + "\n"
+            "⚡ Гол+пас: " + ", ".join(
+                tag(p) + " — " + str(p["g"] + p["a"]) for p in combo))
+    return text
 
 
 def status_block(opp_row, our_row, form_rows):
@@ -353,25 +379,51 @@ def status_block(opp_row, our_row, form_rows):
     our_ga = our_row["ga"] / max(1, our_row["games"])
     form = " ".join(FORM_BADGE[r["res"]] for r in form_rows[-5:]) \
         if form_rows else ""
-    s = ("\n📊 <b>СТАТУС СОПЕРНИКА</b>\n\n"
+    s = ("📊 <b>СТАТУС СОПЕРНИКА</b>\n\n"
          + bot.esc(opp_row.get("name", "Соперник")) + " — "
          + str(opp_row["place"]) + "-е место, "
          + str(opp_row["pts"]) + " "
          + bot.plural(opp_row["pts"], "очко", "очка", "очков")
          + " в " + str(opp_row["games"]) + " "
-         + bot.plural(opp_row["games"], "игре", "играх", "играх")
-         + "\n")
+         + bot.plural(opp_row["games"], "игре", "играх", "играх"))
     if form:
-        s += "Форма последних 5 матчей: " + form + "\n"
-    s += ("Забивает ~" + num_str(opp_gf) + " за игру (наши — "
+        s += "\nФорма последних 5 матчей: " + form
+    s += ("\nЗабивает ~" + num_str(opp_gf) + " за игру (наши — "
           + num_str(our_gf) + "), пропускает ~" + num_str(opp_ga)
-          + " (наши — " + num_str(our_ga) + ")\n")
+          + " (наши — " + num_str(our_ga) + ")")
     return s
+
+
+def manner_of(yc, rc, games):
+    """Вердикт о манере игры по числу карточек на матч."""
+    rate = (yc + rc) / max(1, games)
+    if rate >= 0.4:
+        return "играют жёстко, карточки для них обычное дело"
+    if rate >= 0.2:
+        return "умеренно жёсткая манера игры"
+    return "играют деликатно, без грубости"
+
+
+def dossier_block(d, title):
+    """Текст досье: одинаковый формат для сезона и для всего времени."""
+    wr = round(100 * d["wins"] / max(1, d["games"]))
+    return (title + "\n\n"
+            + str(d["games"]) + " "
+            + bot.plural(d["games"], "матч", "матча", "матчей")
+            + ": побед " + str(d["wins"]) + " (" + str(wr) + "%), ничьих "
+            + str(d["draws"]) + ", поражений " + str(d["losses"])
+            + "\nСредний счёт за игру: "
+            + num_str(d["gf"] / max(1, d["games"])) + ":"
+            + num_str(d["ga"] / max(1, d["games"]))
+            + "\nДисциплина: " + str(d["yc"]) + " ЖК, "
+            + str(d["rc"]) + " КК — "
+            + manner_of(d["yc"], d["rc"], d["games"]))
 
 
 def build_post(match_url, cal_md=""):
     """Пост «Соперник недели». Блоки, которые не распознались,
-    просто опускаются — пост всегда уходит."""
+    просто опускаются — пост всегда уходит. Блоки склеиваются
+    с гарантированным отбиванием пустой строкой."""
     md = bot.jina(match_url, must_contain="teams/application")
     if not md:
         print("Пост соперника: страница матча не скачалась")
@@ -382,9 +434,11 @@ def build_post(match_url, cal_md=""):
     bot.OUR_IS_HOME = bot.OUR_KEY in t1.upper()
     ids = bot.parse_team_ids(md)
     opp_id = ids.get(opp_team)
-    cal_rows = team_results(cal_md, opp_team, datetime.now(bot.MSK).date()) \
+    cal_rows = team_results(cal_md, opp_team,
+                            datetime.now(bot.MSK).date()) \
         if cal_md else []
-    body = ["🎯 <b>СОПЕРНИК НЕДЕЛИ — «" + bot.esc(opp_team) + "»</b>\n\n"]
+    blocks = ["🎯 <b>СОПЕРНИК НЕДЕЛИ — «" + bot.esc(opp_team)
+              + "»</b>"]
     # Статус соперника: standings + форма + средние
     try:
         tmd = bot.tables_text()
@@ -392,20 +446,23 @@ def build_post(match_url, cal_md=""):
         if opp_team in stand and our_team in stand:
             o = dict(stand[opp_team])
             o["name"] = opp_team
-            body.append(status_block(o, stand[our_team], cal_rows))
+            sb = status_block(o, stand[our_team], cal_rows)
+            if sb:
+                blocks.append(sb)
     except Exception:
         print("Пост соперника: статус не собран (продолжаем):")
         print(traceback.format_exc())
     # Последние матчи соперника
     try:
         if cal_rows:
-            body.append("\n📈 <b>ПОСЛЕДНИЕ МАТЧИ СОПЕРНИКА</b>\n\n")
-            for r in cal_rows:
-                body.append("• " + str(r["date"][2]) + "."
-                            + format(r["date"][1], "02d") + " — "
-                            + str(r["mine"]) + ":" + str(r["his"])
-                            + " (" + r["res"] + ", "
-                            + bot.esc(r["other"]) + ")\n")
+            blocks.append("📈 <b>ПОСЛЕДНИЕ МАТЧИ СОПЕРНИКА</b>\n\n"
+                          + "\n".join(
+                              "• " + str(r["date"][2]) + "."
+                              + format(r["date"][1], "02d") + " — "
+                              + str(r["mine"]) + ":" + str(r["his"])
+                              + " (" + r["res"] + ", "
+                              + bot.esc(r["other"]) + ")"
+                              for r in cal_rows))
     except Exception:
         print("Пост соперника: последние матчи не собраны (продолжаем)")
     # Личные встречи или дебют
@@ -415,54 +472,49 @@ def build_post(match_url, cal_md=""):
             total = h2h.get("total") or (h2h.get("our_wins", 0)
                                          + h2h.get("opp_wins", 0)
                                          + len(h2h["rows"]))
-            body.append("\n🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
-                        + str(total) + " "
-                        + bot.plural(total, "матч", "матча", "матчей")
-                        + ", побед у нас " + str(h2h.get("our_wins", 0))
-                        + ", у соперника " + str(h2h.get("opp_wins", 0))
-                        + ", мячи " + str(h2h.get("our_goals", 0)) + ":"
-                        + str(h2h.get("opp_goals", 0)) + "\n")
-            for row in h2h["rows"][:3]:
-                body.append("• " + bot.esc(row) + "\n")
+            blocks.append("🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
+                          + str(total) + " "
+                          + bot.plural(total, "матч", "матча", "матчей")
+                          + ", побед у нас "
+                          + str(h2h.get("our_wins", 0))
+                          + ", у соперника "
+                          + str(h2h.get("opp_wins", 0))
+                          + ", мячи " + str(h2h.get("our_goals", 0))
+                          + ":" + str(h2h.get("opp_goals", 0))
+                          + ("\n" + "\n".join(
+                              "• " + bot.esc(row)
+                              for row in h2h["rows"][:3])
+                              if h2h["rows"] else ""))
         else:
-            body.append("\n🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
-                        "Дебют — встречаемся впервые!\n")
+            blocks.append("🤝 <b>ЛИЧНЫЕ ВСТРЕЧИ</b>\n\n"
+                          "Дебют — встречаемся впервые!")
     except Exception:
         print("Пост соперника: история не собрана (продолжаем)")
     # Ключевые игроки соперника: номера из базы и протоколов
     try:
-        body.append(key_players_block(opp_id, cal_rows))
+        kb = key_players_block(opp_id, cal_rows)
+        if kb:
+            blocks.append(kb)
     except Exception:
         print("Пост соперника: игроки не собраны (продолжаем):")
         print(traceback.format_exc())
-    # Досье соперника: строка текущего сезона
+    # Досье соперника: текущий сезон и всё время в лиге
     try:
-        d = dossier(opp_id)
-        if d:
-            rate = d["yc"] / max(1, d["games"])
-            if rate >= 0.4:
-                manner = "играют жёстко, карточки для них обычное дело"
-            elif rate >= 0.2:
-                manner = "умеренно жёсткая манера игры"
-            else:
-                manner = "играют деликатно, без грубости"
-            body.append(
-                "\n🛡 <b>ДОСЬЕ СОПЕРНИКА</b> (текущий сезон)\n\n"
-                + str(d["games"]) + " "
-                + bot.plural(d["games"], "матч", "матча", "матчей")
-                + ": побед " + str(d["wins"]) + ", ничьих "
-                + str(d["draws"]) + ", поражений " + str(d["losses"])
-                + "\nСредний счёт за игру: "
-                + num_str(d["gf"] / max(1, d["games"])) + ":"
-                + num_str(d["ga"] / max(1, d["games"]))
-                + "\nДисциплина: " + str(d["yc"]) + " ЖК, "
-                + str(d["rc"]) + " КК — " + manner + "\n")
+        ds = team_stats(opp_id)
+        if ds.get("season"):
+            blocks.append(dossier_block(
+                ds["season"], "🛡 <b>ДОСЬЕ СОПЕРНИКА (текущий сезон)"
+                "</b>"))
+        if ds.get("all"):
+            blocks.append(dossier_block(
+                ds["all"], "🏛 <b>ДОСЬЕ СОПЕРНИКА — ВСЁ ВРЕМЯ В ЛИГЕ"
+                "</b>"))
     except Exception:
         print("Пост соперника: досье не собрано (продолжаем):")
         print(traceback.format_exc())
-    body.append("\nВсе карты на стол — остаётся обыграть их на поле!"
-                " ⚽🔥")
-    return "\n".join(body)
+    blocks.append("Все карты на стол — остаётся обыграть их на поле!"
+                  " ⚽🔥")
+    return "\n\n".join(b.strip() for b in blocks if b.strip())
 
 
 def main():
