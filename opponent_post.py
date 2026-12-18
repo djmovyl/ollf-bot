@@ -4,9 +4,11 @@ bot.py не изменяется: загрузчики, парсеры и send()
 через import bot. Режим задаётся окружением:
   prod      — пост уходит в CHANNEL_2 + CHANNEL_3 (маршруты bot.py);
   test_log  — только лог (ручная отладка парсеров).
-Состояние: opponent_state.json (флаг отправки, только prod) и
+Состояние: opponent_state.json (флаг отправки, только prod),
 player_numbers.json (база игровых номеров — заполняется из протоколов
-и сохраняется для будущих прогонов, экономит запросы к Jina)."""
+и сохраняется для будущих прогонов, экономит запросы к Jina) и
+h2h_years.json (годы матчей из блока «Личные встречи» — не меняются
+никогда, кэшируются навсегда)."""
 
 import os
 import re
@@ -20,9 +22,10 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.17 (18.12.2026)"
+VERSION = "opponent-1.18 (18.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
+YEARS_FILE = "h2h_years.json"
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
 FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
 # Как нашу команду пишут в старых матчах: полное имя и бывшее «АйТи».
@@ -64,6 +67,23 @@ def save_numbers(d):
             json.dump(d, f, ensure_ascii=False)
     except Exception:
         print("Не удалось сохранить базу номеров:", NUMBERS_FILE)
+
+
+def load_years():
+    """Кэш годов матчей истории: {'<id матча>': <год>}."""
+    try:
+        with open(YEARS_FILE) as f:
+            return {str(k): int(v) for k, v in json.load(f).items()}
+    except Exception:
+        return {}
+
+
+def save_years(d):
+    try:
+        with open(YEARS_FILE, "w") as f:
+            json.dump(d, f)
+    except Exception:
+        print("Не удалось сохранить годы матчей:", YEARS_FILE)
 
 
 def num_str(x):
@@ -147,19 +167,20 @@ def h2h_info(match_url, our_team):
     по месяцу не вычисляется (27 июля — 2025-й, 22 сентября —
     2024-й), поэтому год берём со страницы самого матча: в строке
     истории есть ссылка ollf.ru/match/<id>, страница скачивается
-    один раз на матч; если год там не найден — запасная эвристика
-    по месяцу. Формат строки: '27 июл. 2025, Волна 10 - 0 АйТи'.
-    День недели (пн..вс, с точкой и без) и время в пост не идут.
-    После чистки ссылок вставляем хвостовой пробел (LINK_RE) —
-    иначе соседние ссылки слипаются ('Волна10 - 0АйТи'). В строках
-    истории команды могут писаться короткими именами ('АйТи') —
-    сверяемся по OUR_ALIASES и по словам имени соперника. Хвосты
-    строки ('Кубок Старз, Чемпионат') обрезаем по маркерам
-    названия турнира. Заглушка анти-бота (короткий ответ)
-    добирается не более чем двумя повторными запросами.
-    Возвращает: None — блока истории нет вовсе (дебют);
-    {'rows': []} — блок есть, но не докачался/не распознался
-    (блок опускается, не 'Дебют')."""
+    один раз на матч; найденные годы сохраняются в h2h_years.json
+    и в следующих прогонах запроса не требуют. Если год не найден —
+    запасная эвристика по месяцу. Формат строки: '27 июл. 2025,
+    Волна 10 - 0 АйТи'. День недели (пн..вс, с точкой и без) и
+    время в пост не идут. После чистки ссылок вставляем хвостовой
+    пробел (LINK_RE) — иначе соседние ссылки слипаются
+    ('Волна10 - 0АйТи'). В строках истории команды могут писаться
+    короткими именами ('АйТи') — сверяемся по OUR_ALIASES и по
+    словам имени соперника. Хвосты строки ('Кубок Старз,
+    Чемпионат') обрезаем по маркерам названия турнира. Заглушка
+    анти-бота (короткий ответ) добирается не более чем двумя
+    повторными запросами. Возвращает: None — блока истории нет
+    вовсе (дебют); {'rows': []} — блок есть, но не докачался/не
+    распознался (блок опускается, не 'Дебют')."""
     url = match_url + "?active=history"
 
     def stub(x):
@@ -259,15 +280,19 @@ def h2h_info(match_url, our_team):
         pending_age += 1
         if pending and pending_age > 6:
             pending = ""
+    years = load_years()
+    new_years = {}
     rows = []
     for r in found:
-        year = None
-        if r["mid"]:
+        year = years.get(r["mid"]) if r["mid"] else None
+        if year is None and r["mid"]:
             # Год — со страницы самого матча, один запрос на матч
             page = bot.jina("https://ollf.ru/match/" + r["mid"])
             if not stub(page):
                 year = h2h_year_of(page)
-            if year is None:
+            if year is not None:
+                new_years[r["mid"]] = year
+            else:
                 print("Личные встречи: год матча", r["mid"],
                       "со страницы не найден — эвристика по месяцу")
         if year is None and r["date"]:
@@ -283,6 +308,10 @@ def h2h_info(match_url, our_team):
         row = re.sub(r"\s+", " ", row).strip().strip(",")
         if row and row not in rows:
             rows.append(row[:160])
+    if new_years:
+        years.update(new_years)
+        save_years(years)
+        print("Годы матчей сохранены в кэш:", new_years)
     if not rows:
         print("Личные встречи: блок найден, строки не распознаны "
               "(для отладки). Обработанные строки блока:")
