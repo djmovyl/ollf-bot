@@ -4,7 +4,12 @@ on:
   schedule:
     # Пятница 16:00 UTC = 19:00 МСК — пост «Соперник недели»
     - cron: "0 16 * * 5"
-  workflow_dispatch:        # ручной запуск: тихий тест (только лог)
+  workflow_dispatch:
+    inputs:
+      test_match:
+        description: "URL матча для теста (пусто — обычный прогон)"
+        required: false
+        default: ""
 
 concurrency:
   group: opponent-post
@@ -40,6 +45,8 @@ jobs:
           # Ручной запуск — тихий test_log (пост только в лог),
           # плановый по cron — prod (рассылка в CHANNEL_2 + CHANNEL_3)
           OPP_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_log' || 'prod' }}
+          # URL матча вручную подставляется только при ручном запуске
+          OPP_TEST_MATCH: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_match || '' }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
           CHANNEL_2: ${{ secrets.CHANNEL_2 }}
