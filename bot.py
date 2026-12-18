@@ -1,13 +1,16 @@
 import os, re, time, json, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.51 (15.12.2026)"
+VERSION = "bot-2.52 (18.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
 # Вторая группа-зеркало: посты дублируются туда, если секрет задан.
 # Если CHANNEL_2 пуст — бот просто шлёт только в основную группу
 CHANNEL_2 = os.environ.get("CHANNEL_2", "")
+# Основной канал ФК: боевые посты уходят сюда вместе с CHANNEL_2.
+# CHANNEL — только тестовая площадка (реплеи), в prod не входит.
+CHANNEL_3 = os.environ.get("CHANNEL_3", "")
 # Адрес Telegram API: через Cloudflare Worker, если задан TG_API_URL
 TG_API = os.environ.get("TG_API_URL", "https://api.telegram.org")
 # Секрет прокси из воркера (заголовок x-proxy-secret)
@@ -211,7 +214,13 @@ def send(text):
     if MODE == "test_live":
         print("[ТЕСТ-ЛАЙВ] Отправляю в канал:")
         print(text.replace("<b>", "").replace("</b>", ""))
-    for ch in (CHANNEL, CHANNEL_2):
+    # Маршруты рассылки: реплей — в тестовый CHANNEL, бой — в
+    # CHANNEL_2 + CHANNEL_3 (канал ФК). CHANNEL в prod не участвует.
+    if MODE == "test_live":
+        channels = (CHANNEL,)
+    else:
+        channels = (CHANNEL_2, CHANNEL_3)
+    for ch in channels:
         if not ch:
             continue
         res = tg("sendMessage", chat_id=ch, text=text[:3900],
