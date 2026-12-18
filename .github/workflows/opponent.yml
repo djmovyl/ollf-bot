@@ -1,0 +1,57 @@
+name: FC ITPROVIDER Opponent Post
+
+on:
+  schedule:
+    # Пятница 16:00 UTC = 19:00 МСК — пост «Соперник недели»
+    - cron: "0 16 * * 5"
+  workflow_dispatch:        # ручной запуск: тихий тест (только лог)
+
+concurrency:
+  group: opponent-post
+  cancel-in-progress: false
+
+jobs:
+  opponent-post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Restore opponent state
+        uses: actions/cache/restore@v4
+        with:
+          path: opponent_state.json
+          key: opponent-state-${{ github.run_id }}
+          restore-keys: |
+            opponent-state-
+
+      - name: Run opponent post
+        run: python opponent_post.py
+        env:
+          # Ручной запуск — тихий test_log (пост только в лог),
+          # плановый по cron — prod (рассылка в CHANNEL_2 + CHANNEL_3)
+          OPP_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_log' || 'prod' }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL: ${{ secrets.CHANNEL }}
+          CHANNEL_2: ${{ secrets.CHANNEL_2 }}
+          CHANNEL_3: ${{ secrets.CHANNEL_3 }}
+          TG_API_URL: ${{ secrets.TG_API_URL }}
+          TG_PROXY_SECRET: ${{ secrets.TG_PROXY_SECRET }}
+          JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          STREAM_URL: ${{ secrets.STREAM_URL }}
+
+      - name: Save opponent state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: opponent_state.json
+          key: opponent-state-${{ github.run_id }}
