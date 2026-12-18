@@ -22,7 +22,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.21 (19.12.2026)"
+VERSION = "opponent-1.22 (19.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -327,55 +327,6 @@ def h2h_info(match_url, our_team):
     return {"rows": rows}
 
 
-def team_stats(team_id):
-    """Статистика команды со страницы /stats — две строки за ОДИН
-    запрос: текущий сезон ('Сезон <год>') и всё время в лиге
-    ('ЗА ВСЕ ВРЕМЯ'). Колонки: И В ВО ВПн Н ППн ПО П МЗ МП ЖК КК
-    (хвостовую колонку минут игнорируем). Контроль сходимости:
-    победы + ничьи + поражения = матчи."""
-    if not team_id:
-        return {}
-    md = bot.jina("https://ollf.ru/team/" + str(team_id) + "/stats")
-    if not md:
-        return {}
-    res = {}
-    year = str(datetime.now(bot.MSK).year)
-    for line in md.splitlines():
-        low = line.lower()
-        label = None
-        if "сезон" in low and year in line:
-            label = year
-        elif "за все время" in low:
-            label = "все время"
-        if not label:
-            continue
-        tail = line.split(label, 1)[1]
-        # Ссылки выпадашки ('[Сезон 2026](...?season_id=...)') чисел
-        # после метки не дают — отсекаются проверкой длины
-        nums = [int(x) for x in re.findall(r"\d{1,4}", tail)]
-        if len(nums) < 12:
-            continue
-        g, w1, w2, w3, dr, l1, l2, l3, gf, ga, yc, rc = nums[:12]
-        wins, losses = w1 + w2 + w3, l1 + l2 + l3
-        if wins + dr + losses != g:
-            print("Статистика: контроль не сошёлся (для отладки), "
-                  "строка:", line[:200])
-            continue
-        d = {"games": g, "wins": wins, "draws": dr, "losses": losses,
-             "gf": gf, "ga": ga, "yc": yc, "rc": rc}
-        if label == year:
-            res["season"] = d
-        else:
-            res["all"] = d
-        if "season" in res and "all" in res:
-            break
-    if not res:
-        idx = md.find("Сезон")
-        print("Статистика: строки не распознаны (для отладки), окно:",
-              md[max(0, idx - 100): idx + 500].replace("\n", " ¶ "))
-    return res
-
-
 def protocol_numbers(match_url, names, team_id=None):
     """Номера игроков из протокола матча '?active=protocol'. Протокол —
     не таблица, а список <li class="protocol__item">: номер в спане
@@ -556,32 +507,6 @@ def status_block(opp_row, our_row, form_rows):
     return s
 
 
-def dossier_block(ds, dall):
-    """Единое досье: сезон (матчи, результативность, карточки) из
-    /stats одним блоком, «За всё время» — итоговой строкой внизу
-    без отдельного заголовка."""
-    wr = round(100 * ds["wins"] / max(1, ds["games"]))
-    s = ("🛡 <b>ДОСЬЕ СОПЕРНИКА (текущий сезон)</b>\n\n"
-         + str(ds["games"]) + " "
-         + bot.plural(ds["games"], "матч", "матча", "матчей")
-         + ": побед " + str(ds["wins"]) + " (" + str(wr) + "%), ничьих "
-         + str(ds["draws"]) + ", поражений " + str(ds["losses"])
-         + "\nСредний счёт за игру: "
-         + num_str(ds["gf"] / max(1, ds["games"])) + ":"
-         + num_str(ds["ga"] / max(1, ds["games"]))
-         + "\nДисциплина: " + str(ds["yc"]) + " ЖК, "
-         + str(ds["rc"]) + " КК")
-    if dall:
-        wr_all = round(100 * dall["wins"] / max(1, dall["games"]))
-        s += ("\n\nЗа всё время: "
-              + str(dall["games"]) + " "
-              + bot.plural(dall["games"], "матч", "матча", "матчей")
-              + " — побед " + str(dall["wins"]) + " (" + str(wr_all)
-              + "%), ничьих " + str(dall["draws"]) + ", поражений "
-              + str(dall["losses"]))
-    return s
-
-
 def build_post(match_url, cal_md=""):
     """Пост «Соперник недели». Блоки, которые не распознались,
     просто опускаются — пост всегда уходит. Блоки склеиваются
@@ -648,16 +573,6 @@ def build_post(match_url, cal_md=""):
             blocks.append(kb)
     except Exception:
         print("Пост соперника: игроки не собраны (продолжаем):")
-        print(traceback.format_exc())
-    # Досье соперника: сезон с карточками и всё время — из /stats,
-    # единым блоком без второго заголовка
-    try:
-        ds = team_stats(opp_id)
-        if ds.get("season") or ds.get("all"):
-            blocks.append(dossier_block(ds.get("season"),
-                                        ds.get("all")))
-    except Exception:
-        print("Пост соперника: досье не собрано (продолжаем):")
         print(traceback.format_exc())
     blocks.append("Вперед, ITPROVIDER! ⚽🔥")
     return "\n\n".join(b.strip() for b in blocks if b.strip())
