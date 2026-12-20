@@ -1,7 +1,7 @@
-import os, re, time, json, requests, traceback
+import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.52 (18.12.2026)"
+VERSION = "bot-2.53 (21.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -44,8 +44,9 @@ LINEUP_CHECK_BEFORE = 20
 # перечитывает страницу матча раз в минуту — события уходят в канал
 # с лагом до минуты вместо 10 минут крона
 LIVE_POLL_SEC = 60
-# Страховка: если матч начался, крутимся не дольше 150 минут —
-# дальше остаток матч-дня доберут крон-прогоны
+# Страховка: после старта матча крутимся не дольше 150 минут.
+# Цикл теперь не выходит наtend — он ждёт подтверждения финала,
+# чтобы финальный пост не уезжал на вечер при редких крон-прогонах.
 LIVE_LOOP_LIMIT_MIN = 150
 VK_TRANSLATION = "https://vkvideo.ru/@club154907309/all"
 # Ссылка на трансляцию: берём из секрета STREAM_URL, если задан,
@@ -67,6 +68,14 @@ except ImportError:
 
 # Поля сезонной статистики: переживают ежедневный сброс состояния
 STATS_KEYS = ("season_stats", "stats_synced_at", "stats_synced_match_urls")
+
+# Отладочные дампы: печатаем один раз за прогон, иначе живой цикл
+# на каждой пустой итерации раздувает лог сотнями тысяч символов
+_DEBUG_DUMPED = {"events": False, "lineups": False, "score": False}
+
+# Кулдаун траты ключа Jina в обходе кэша: живой цикл не должен
+# выжигать ключ каждую минуту при упорных заглушках
+_LAST_KEY_TS = {"ts": 0.0}
 
 # Служебные константы для регулярок: избегаем опасных последовательностей
 BS = chr(92)
@@ -316,26 +325,40 @@ def direct_fetch(url, html=False):
         return ""
 
 
-def jina_reader(url, html=False):
+def jina_reader(url, html=False, no_cache=False):
     """Jina Reader ступенями, ключ — только в крайнем случае:
-    1) до 10 анонимных попыток на исходном адресе;
-    2) до 10 анонимных попыток с обходом кэша (?r=2);
+    1) до 10 анонимных попыток на исходном адресе (при no_cache=True
+       пропускаем — кэшированная копия не нужна);
+    2) до 10 анонимных попыток с обходом кэша (?r=2 или nonce);
     3) одна попытка с ключом из секрета JINA_API_KEY.
     401 и «подозрительно мал» HTML переводят на следующую ступень.
-    Запросы с ключом помечены звёздочкой в логе."""
+    Запросы с ключом помечены звёздочкой в логе.
+
+    no_cache=True — живой опрос матч-дня: каждая попытка несёт
+    уникальный nonce, кэшированные копии Jina не отдаются. Ключ в
+    этом режиме тратится не чаще раза в 5 минут — иначе упорные
+    заглушки анти-бота выжгли бы ключ на каждой итерации."""
     h0 = {"X-Return-Format": "html" if html else "markdown",
           "X-Retain-Images": "none"}
     h1 = dict(h0)
     h1["Authorization"] = "Bearer " + JINA_KEY
     sep = "&" if "?" in url else "?"
-    stages = [("исходный", h0, url, 10),
-              ("обход кэша", h0, url + sep + "r=2", 10)]
-    if JINA_KEY:
+    if no_cache:
+        stages = [("обход кэша", h0, url, 3)]
+    else:
+        stages = [("исходный", h0, url, 10),
+                  ("обход кэша", h0, url + sep + "r=2", 10)]
+    if JINA_KEY and ((not no_cache)
+                     or (time.time() - _LAST_KEY_TS["ts"] > 300)):
         stages.append(("ключ", h1, url, 1))
-    for i, (label, h, u, tries) in enumerate(stages):
+    for i, (label, h, base_url, tries) in enumerate(stages):
         with_key = h is h1
         nxt = stages[i + 1][0] if i + 1 < len(stages) else None
         for attempt in range(tries):
+            u = base_url
+            if no_cache and not with_key:
+                u = (base_url + sep + "r="
+                     + str(int(time.time() * 10)) + str(attempt))
             try:
                 r = requests.get("https://r.jina.ai/" + u,
                                  headers=h, timeout=60)
@@ -344,6 +367,8 @@ def jina_reader(url, html=False):
                       "->", r.status_code, len(r.text),
                       "|", label, "| попытка", attempt + 1, "из", tries)
                 if r.status_code == 200 and r.text.strip():
+                    if with_key:
+                        _LAST_KEY_TS["ts"] = time.time()
                     if html and not with_key and len(r.text) < 30000:
                         print("Анонимный HTML подозрительно мал"
                               + (" — следующая ступень: " + nxt
@@ -391,14 +416,17 @@ def remember_path(name):
         pass
 
 
-def jina(url, html=False, must_contain=None):
+def jina(url, html=False, must_contain=None, no_cache=False):
     """Общий загрузчик: перебираем пути в запомненном порядке —
     Worker, прокси allorigins, прокси codetabs, прямой запрос,
     Jina Reader. Имя сохранено, чтобы не править вызовы по всему файлу.
 
     must_contain — маркер настоящей страницы: если его в контенте нет,
     это заглушка анти-бота (прокси отдают её со статусом 200). Такой
-    ответ отбрасываем, путь заглушки удачным не считаем."""
+    ответ отбрасываем, путь заглушки удачным не считаем.
+
+    no_cache=True — пробрасывается в jina_reader: живой опрос матч-дня
+    идёт с уникальным nonce, мимо кэша Jina."""
     for name in list(PATH_PREF):
         if name == "worker":
             raw = worker_fetch(url)
@@ -409,7 +437,7 @@ def jina(url, html=False, must_contain=None):
         elif name == "direct":
             raw = direct_fetch(url, html=True)
         elif name == "jina":
-            raw = jina_reader(url, html)
+            raw = jina_reader(url, html, no_cache)
         else:
             raw = None
         if not raw:
@@ -424,10 +452,11 @@ def jina(url, html=False, must_contain=None):
     return ""
 
 
-def jina_full_html(url):
+def jina_full_html(url, no_cache=False):
     """Полный HTML: пути в запомненном порядке, у каждого — проверка
     на 'подозрительно мал' (защита от заглушек). Для Jina обход кэша
-    и ключ уже встроены в jina_reader — здесь просто один вызов."""
+    и ключ уже встроены в jina_reader — здесь просто один вызов.
+    no_cache=True — живой опрос: nonce в каждой попытке."""
     best = ""
     for name in list(PATH_PREF):
         if name == "worker":
@@ -439,7 +468,7 @@ def jina_full_html(url):
         elif name == "direct":
             raw = direct_fetch(url, html=True)
         else:
-            raw = jina_reader(url, html=True)
+            raw = jina_reader(url, html=True, no_cache=no_cache)
         if len(raw) >= 50000:
             remember_path(name)
             return raw
@@ -784,7 +813,8 @@ def our_lineup(md, proto, our_name=None):
             best = max(cand, key=len)
             if len(best) >= 5:
                 return best
-    if proto:
+    if proto and not _DEBUG_DUMPED["lineups"]:
+        _DEBUG_DUMPED["lineups"] = True
         print("---- СЫРЫЕ СТРОКИ СОСТАВОВ ----")
         idx = proto.upper().find("СТАРТОВЫЕ СОСТАВЫ")
         shown = 0
@@ -881,13 +911,18 @@ def merge_events(md, proto):
         for e in src:
             if e["et"] in ("unknown", "subst"):
                 continue
-            key = (e["minute"], e["et"], tuple(e["players"]))
+            # Ключ дедупликации включает счёт на момент события:
+            # два гола одной минуты и одного игрока (2:1 и 3:1)
+            # больше не склеиваются — раньше второе съедалось
+            key = (e["minute"], e["et"], tuple(e["players"]),
+                   tuple(e.get("score") or []))
             if key in seen:
                 continue
             seen.add(key)
             evs.append(e)
     evs.sort(key=lambda e: e["minute"])
-    if not evs:
+    if not evs and not _DEBUG_DUMPED["events"]:
+        _DEBUG_DUMPED["events"] = True
         print("---- СЫРЫЕ СТРОКИ СОБЫТИЙ (протокол, первые 60 строк) ----")
         src = proto or md or ""
         idx = src.find("События")
@@ -1059,7 +1094,8 @@ def final_score_from_page(md, t1=None, t2=None):
                 continue
         print("Счёт из шапки страницы:", a, "-", b)
         return [a, b]
-    if t1 and t2:
+    if t1 and t2 and not _DEBUG_DUMPED["score"]:
+        _DEBUG_DUMPED["score"] = True
         print("---- СЫРАЯ ЗОНА СЧЁТА (первые 1500 симв.) ----")
         print(zone[:1500])
     return None
@@ -1165,13 +1201,9 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
     seen = set()
     score = [0, 0]
     for e in sorted(raw_evs, key=lambda e: e["minute"]):
-        key = (e["minute"], e["et"],
-               e["players"][0] if e["players"] else "?")
-        if key in seen:
-            continue
-        seen.add(key)
+        player = e["players"][0] if e["players"] else "?"
         ev = {"et": e["et"], "minute": e["minute"],
-              "player": e["players"][0] if e["players"] else "?",
+              "player": player,
               "assist": e["players"][1] if len(e["players"]) > 1
               else None}
         if e["et"] == "card":
@@ -1185,21 +1217,31 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
             ev["ours"] = OUR_IS_HOME == (e["scoring"] == "home")
         else:
             ev["ours"] = any(p in our_names for p in e["players"])
-        if e["et"] in ("goal", "autogoal"):
+        # Счёт после события считаем на копии — до решения о дубле.
+        # Ключ дедупликации теперь «минута-тип-игрок-счёт»: голы
+        # одной минуты и одного игрока (2:1 и 3:1) разошлись,
+        # а дубль из второй ленты не задваивает счёт
+        cand = score[:]
+        if ev["et"] in ("goal", "autogoal"):
             if "team_id" in e and e.get("team_id") is not None \
                     and (id1 is not None or id2 is not None):
                 if e["team_id"] == id1:
-                    score[0] += 1
+                    cand[0] += 1
                 elif e["team_id"] == id2:
-                    score[1] += 1
+                    cand[1] += 1
             elif ev["ours"]:
-                score[0 if OUR_IS_HOME else 1] += 1
+                cand[0 if OUR_IS_HOME else 1] += 1
             else:
-                score[1 if OUR_IS_HOME else 0] += 1
+                cand[1 if OUR_IS_HOME else 0] += 1
+        key = (e["minute"], ev["et"], player, tuple(cand))
+        if key in seen:
+            continue
+        seen.add(key)
+        score[:] = cand
         if e.get("score") and e["score"] != [0, 0]:
             ev["score"] = list(e["score"])
         else:
-            ev["score"] = page_score[:] if page_score else score[:]
+            ev["score"] = page_score[:] if page_score else cand[:]
         events.append(ev)
     events.sort(key=lambda e: e["minute"])
     return events
@@ -1437,21 +1479,30 @@ def hour_reminder(time_str, loc):
 
 
 def final_post_text(sc, our_team, opp_team):
-    """Текст «МАТЧ ЗАВЕРШЁН» — общий для боевого режима и реплея,
-    чтобы в канале не было расхождений. Единый стиль оформления:
-    счёт кейкап-цифрами на отдельном абзаце — самый крупный элемент."""
+    """Текст «МАТЧ ЗАВЕРШЁН» — общий для боевого режима и реплея.
+    Счёт нормализуется под нашу сторону (наши голы первыми), вердикт
+    всегда со счётом и именами — путаницы «хозяин : гость» больше нет,
+    при любом исходе (победа, ничья, поражение) формулировка своя."""
     our, opp = (sc[0], sc[1]) if OUR_IS_HOME else (sc[1], sc[0])
     if our > opp:
-        verdict, emj = "ПОБЕДА!", "🎉"
+        emj = "🎉"
+        verdict = ("<b>" + esc(our_team) + " побеждает «" + esc(opp_team)
+                   + "» со счётом " + str(our) + ":" + str(opp) + "!</b>")
+        closer = "Спасибо за игру, команда! 💙"
     elif our < opp:
-        verdict, emj = "ПОРАЖЕНИЕ", "😔"
+        emj = "😔"
+        verdict = ("«" + esc(opp_team) + "» оказывается сильнее — "
+                   + str(opp) + ":" + str(our) + ".")
+        closer = "Разбираем ошибки и готовимся к следующей игре! 💪"
     else:
-        verdict, emj = "НИЧЬЯ", "🤝"
+        emj = "🤝"
+        verdict = ("Ничья! " + esc(our_team) + " — «" + esc(opp_team)
+                   + "» " + str(our) + ":" + str(opp))
+        closer = "Борьбу продолжаем — вперёд, ITPROVIDER! 💙"
     return ("🏁 <b>МАТЧ ЗАВЕРШЁН!</b>\n\n"
             + esc(our_team) + " — " + esc(opp_team) + "\n\n"
-            + score_big(sc) + "\n\n"
-            + emj + " <b>" + verdict + "</b> " + emj
-            + "\n\nСпасибо за игру, команда! 💙")
+            + score_big((our, opp)) + "\n\n"
+            + emj + " " + verdict + "\n\n" + closer)
 
 
 def started_post_text(t1, t2):
@@ -1957,16 +2008,23 @@ def main():
     # Живой цикл матч-дня: до окна матча выходим как раньше —
     # крон вернётся через 10 минут. С момента T-20 (или 11:00 при
     # неизвестном времени) бот не выходит из прогона: раз в минуту
-    # перечитывает страницы матча и постит новые события. Параллельные
-    # крон-прогоны стоят в очереди (concurrency group) и после
-    # завершения цикла увидят final=True и выйдут без дублей.
+    # перечитывает страницы матча и постит новые события. После старта
+    # цикл НЕ закрывается на tend — он ждёт подтверждения финала,
+    # поэтому редкий крон и кэш Jina больше не откладывают итоговый
+    # пост на вечер. Параллельные крон-прогоны стоят в очереди
+    # (concurrency group) и после завершения цикла увидят final=True
+    # и выйдут без дублей.
     loop_deadline = now + timedelta(minutes=LIVE_LOOP_LIMIT_MIN)
+    prev_sig = None
+    stale_rounds = 0
+    force_bypass = False
     while True:
         now = datetime.now(MSK)
         print("Живой цикл: итерация,", now.strftime("%H:%M"))
+        win_now = win_start <= now < ann_until
 
         # Состав: перечитываем протокол — списки появляются не сразу
-        if win and st.get("lineup") != tk:
+        if win_now and st.get("lineup") != tk:
             nlineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
             if nlineup:
                 lineup = nlineup
@@ -2065,21 +2123,46 @@ def main():
             return
         if st.get("started") and now > loop_deadline:
             print("Живой цикл исчерпал", LIVE_LOOP_LIMIT_MIN,
-                  "минут — остаток доберут крон-прогоны")
+                  "минут — финал добьют следующие прогоны"
+                  " (кандидат счёта сохранён в состоянии)")
             return
-
-        # Вне окна матч-дня — выходим, крон вернётся через 10 минут
-        if not win:
+        # Вне окна матч-дня выходим только пока матч не начался.
+        # После старта крутимся до подтверждения финала — не зависим
+        # от редких крон-прогонов (фикс отложенного на вечер итога)
+        if not win_now and not st.get("started"):
             return
-        # Пауза минуту и перечитываем страницы матча
+        # Пауза минуту и перечитываем страницы матча.
+        # Защита от кэша Jina: если протокол и HTML не менялись
+        # три итерации подряд — следующая перечитка с уникальным
+        # nonce мимо кэша (иначе живая лента замирает на старом
+        # снимке страницы, как случилось в матч-дне 20.12)
         time.sleep(LIVE_POLL_SEC)
-        nmd = jina(match_url, must_contain="teams/application")
+        bypass_now = force_bypass
+        force_bypass = False
+        nmd = jina(match_url, must_contain="teams/application",
+                   no_cache=bypass_now)
         if nmd:
             md = nmd
-        nhtml = jina_full_html(match_url)
+        nhtml = jina_full_html(match_url, no_cache=bypass_now)
         if nhtml:
             html = nhtml
-        proto = jina(match_url + "?active=protocol")
+        nproto = jina(match_url + "?active=protocol", no_cache=bypass_now)
+        if nproto:
+            proto = nproto
+        sig = (hashlib.md5((nproto or "").encode("utf-8", "ignore"))
+               .hexdigest()
+               + "|" + hashlib.md5((nhtml or "").encode("utf-8", "ignore"))
+               .hexdigest())
+        if sig == prev_sig:
+            stale_rounds += 1
+        else:
+            stale_rounds = 0
+        prev_sig = sig
+        if stale_rounds >= 3:
+            stale_rounds = 0
+            force_bypass = True
+            print("Страницы не меняются 3 итерации — следующая перечитка"
+                  " с обходом кэша")
 
 
 if __name__ == "__main__":
