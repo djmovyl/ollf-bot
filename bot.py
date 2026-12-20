@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.55 (21.12.2026)"
+VERSION = "bot-2.56 (21.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1301,7 +1301,11 @@ def post_events(events, st, match_url, do_send=True):
             counts.setdefault(ev["player"],
                               {"goals": 0, "assists": 0,
                                "yellow": 0})["yellow"] += 1
-        eid = str(ev["minute"]) + "-" + ev["et"] + "-" + ev["player"]
+        # Ключ опубликованных постов со счётом: два гола одной минуты
+        # и одного игрока (2:1 и 3:1) имеют одинаковый префикс
+        # «минута-тип-игрок» — без счёта пост второго гола съедался
+        eid = (str(ev["minute"]) + "-" + ev["et"] + "-" + ev["player"]
+               + "-" + str(tuple(ev["score"])))
         if eid not in st["seen"]:
             post = None
             try:
@@ -1575,6 +1579,20 @@ def load_page_bundle(match_url):
         except Exception:
             print("Ошибка числового фолбэка (продолжаем):")
             print(traceback.format_exc())
+    # Локация в реплее: страница матча площадку без слова «стадион»
+    # не отдаёт — подтягиваем календарь, как это делает боевой матч-день
+    if loc == "уточняется":
+        try:
+            cal = jina(CALENDAR_URL, must_contain=OUR_KEY)
+            if cal:
+                cal_url, cal_date, cal_time, cal_venue = \
+                    find_our_match(cal, datetime.now(MSK).date())
+                if cal_venue:
+                    loc = cal_venue
+                    print("Локация из календаря:", loc)
+        except Exception:
+            print("Ошибка получения локации из календаря (продолжаем):")
+            print(traceback.format_exc())
     time_str = "уточняется"
     if mtime:
         time_str = format(mtime[0], "02d") + ":" + format(mtime[1], "02d")
@@ -1656,7 +1674,11 @@ def replay_full():
         return
     time.sleep(3)
     print("---- МАТЧ ЗАВЕРШЁН ----")
-    send(final_post_text(sc, t1, t2))
+    # Имена в вердикте — наша команда первой (как в боевом финале),
+    # иначе реплей называет победителем команду-хозяина
+    our_team = t1 if OUR_IS_HOME else t2
+    opp_team = t2 if our_team == t1 else t1
+    send(final_post_text(sc, our_team, opp_team))
     # Финальный синк: страница заявки уже включает сыгранный матч
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
 
