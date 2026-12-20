@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.54 (21.12.2026)"
+VERSION = "bot-2.55 (21.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -320,19 +320,33 @@ def direct_fetch(url, html=False):
         return ""
 
 
-def jina_reader(url, html=False, no_cache=False):
+def mark_key_fail():
+    """Ключ Jina вернул заглушку анти-бота — уходим в кулдаун:
+    ступень с ключом не пробуем 20 минут (и в этом, и в следующих
+    прогонах, пока состояние живо). Анонимные ступени продолжают
+    работать, ключ экономится."""
+    try:
+        s = load_state()
+        s["key_fail_ts"] = time.time()
+        save_state(s)
+        print("Ключ Jina вернул заглушку — кулдаун 20 минут"
+              " на его использование")
+    except Exception:
+        pass
+
+
+def jina_reader(url, html=False, no_cache=False, must_contain=None):
     """Jina Reader ступенями, ключ — только в крайнем случае:
     1) до 10 анонимных попыток на исходном адресе (при no_cache=True
        пропускаем — кэшированная копия не нужна);
     2) до 10 анонимных попыток с обходом кэша (?r=2 или nonce);
-    3) одна попытка с ключом из секрета JINA_API_KEY.
-    401 и «подозрительно мал» HTML переводят на следующую ступень.
-    Запросы с ключом помечены звёздочкой в логе.
-
-    no_cache=True — живой опрос матч-дня: каждая попытка несёт
-    уникальный nonce, кэшированные копии Jina не отдаются. Ключ в
-    этом режиме тратится не чаще раза в 5 минут — иначе упорные
-    заглушки анти-бота выжгли бы ключ на каждой итерации."""
+    3) одна попытка с ключом из секрета JINA_API_KEY — не чаще раза
+       в 20 минут после заглушки (кулдаун в состоянии) и не чаще
+       раза в 5 минут в режиме no_cache.
+    must_contain проверяется на месте: заглушка с ключом помечается
+    как провал ключа — состояние переживает прогоны, крон тоже видит
+    кулдаун. 401 и «подозрительно мал» HTML переводят на следующую
+    ступень. Запросы с ключом помечены звёздочкой в логе."""
     h0 = {"X-Return-Format": "html" if html else "markdown",
           "X-Retain-Images": "none"}
     h1 = dict(h0)
@@ -343,8 +357,18 @@ def jina_reader(url, html=False, no_cache=False):
     else:
         stages = [("исходный", h0, url, 10),
                   ("обход кэша", h0, url + sep + "r=2", 10)]
-    if JINA_KEY and ((not no_cache)
-                     or (time.time() - _LAST_KEY_TS["ts"] > 300)):
+    key_ok = True
+    if JINA_KEY:
+        try:
+            kf = load_state().get("key_fail_ts", 0)
+            if kf and time.time() - kf < 1200:
+                print("Ключ Jina на кулдауне после заглушки — пропускаем")
+                key_ok = False
+        except Exception:
+            pass
+    if JINA_KEY and key_ok and ((not no_cache)
+                                or (time.time()
+                                    - _LAST_KEY_TS["ts"] > 300)):
         stages.append(("ключ", h1, url, 1))
     for i, (label, h, base_url, tries) in enumerate(stages):
         with_key = h is h1
@@ -364,6 +388,16 @@ def jina_reader(url, html=False, no_cache=False):
                 if r.status_code == 200 and r.text.strip():
                     if with_key:
                         _LAST_KEY_TS["ts"] = time.time()
+                    # Маркер настоящей страницы проверяем здесь:
+                    # так заглушка с ключом помечается кулдауном
+                    if must_contain \
+                            and must_contain.lower() not in r.text.lower():
+                        print("jina: в контенте нет маркера '"
+                              + must_contain
+                              + "' — похоже на заглушку анти-бота")
+                        if with_key:
+                            mark_key_fail()
+                        continue
                     if html and not with_key and len(r.text) < 30000:
                         print("Анонимный HTML подозрительно мал"
                               + (" — следующая ступень: " + nxt
@@ -418,7 +452,9 @@ def jina(url, html=False, must_contain=None, no_cache=False):
 
     must_contain — маркер настоящей страницы: если его в контенте нет,
     это заглушка анти-бота (прокси отдают её со статусом 200). Такой
-    ответ отбрасываем, путь заглушки удачным не считаем.
+    ответ отбрасываем, путь заглушки удачным не считаем. Для Jina
+    маркер пробрасывается в jina_reader: заглушка с ключом помечает
+    ключ кулдауном.
 
     no_cache=True — пробрасывается в jina_reader: живой опрос матч-дня
     идёт с уникальным nonce, мимо кэша Jina."""
@@ -432,7 +468,7 @@ def jina(url, html=False, must_contain=None, no_cache=False):
         elif name == "direct":
             raw = direct_fetch(url, html=True)
         elif name == "jina":
-            raw = jina_reader(url, html, no_cache)
+            raw = jina_reader(url, html, no_cache, must_contain)
         else:
             raw = None
         if not raw:
