@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.53 (21.12.2026)"
+VERSION = "bot-2.54 (21.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -23,18 +23,21 @@ TABLES_URL = "https://ollf.ru/tournament/1067343/tables"
 OUR_KEY = "ITPROVIDER"
 # Режимы работы:
 #   "prod"      -> боевой: календарь + реальные посты в канал
-#   "test_log"  -> тест: разбор MATCH_URL, только лог
-#   "test_live" -> тест: РЕПЛЕЙ полного матч-дня на MATCH_URL,
-#                  все посты (анонс, напоминание, состав, старт,
-#                  события, итог) реально уходят в канал
-# Режим берём из окружения: ручной запуск workflow (workflow_dispatch)
-# получает test_log (тихий тест), плановые прогоны по cron — prod.
-# Значение в коде — только фолбэк для локального запуска.
+#   "test_log"  -> полный боевой сценарий на реальном матче,
+#                  но посты только в лог (проверка без рассылки)
+#   "test_live" -> РЕПЛЕЙ полного матч-дня на MATCH_URL (адрес можно
+#                  задать переменной BOT_TEST_MATCH), посты только в лог
+# Режим берём из окружения: ручной запуск workflow выбирает режим
+# в выпадающем списке (prod / test_log / test_live), плановые прогоны
+# по cron — prod. Значение в коде — фолбэк для локального запуска.
 MODE = os.environ.get("BOT_MODE", "test_log").strip().strip('"').lstrip("\\")
 # Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
-# Матч для тестовых прогонов (ChessBall — ФК Группа компаний 369)
-MATCH_URL = "https://ollf.ru/match/5905529"
+# Матч для реплея: из переменной окружения BOT_TEST_MATCH (ручной
+# запуск с URL в поле match_url) или запасной тестовый матч
+# (ChessBall — ФК Группа компаний 369)
+MATCH_URL = os.environ.get("BOT_TEST_MATCH", "").strip() \
+    or "https://ollf.ru/match/5905529"
 START_H, START_M = 18, 0
 DURATION_MIN = 75
 # Окно состава растянуто до 20 минут до старта — при редких прогонах
@@ -45,14 +48,14 @@ LINEUP_CHECK_BEFORE = 20
 # с лагом до минуты вместо 10 минут крона
 LIVE_POLL_SEC = 60
 # Страховка: после старта матча крутимся не дольше 150 минут.
-# Цикл теперь не выходит наtend — он ждёт подтверждения финала,
+# Цикл теперь не закрывается на tend — он ждёт подтверждения финала,
 # чтобы финальный пост не уезжал на вечер при редких крон-прогонах.
 LIVE_LOOP_LIMIT_MIN = 150
 VK_TRANSLATION = "https://vkvideo.ru/@club154907309/all"
 # Ссылка на трансляцию: берём из секрета STREAM_URL, если задан,
 # иначе — запасная ссылка на канал VK
 STREAM_URL = os.environ.get("STREAM_URL", VK_TRANSLATION)
-# У каждого режима своё состояние: реплей не должен оставлять «seen»
+# У каждого режима своё состояние: тесты не должны оставлять «seen»
 # и пометки синка статистики в боевом prod_state.json
 STATE_FILE = {"prod": "prod_state.json",
               "test_log": "test_state.json",
@@ -216,28 +219,20 @@ def esc(s):
 
 
 def send(text):
-    if MODE == "test_log":
-        print("[ТЕСТ] Сообщение НЕ отправлено в канал:")
-        print(text.replace("<b>", "").replace("</b>", ""))
+    # Маршруты рассылки: бой — в CHANNEL_2 + CHANNEL_3 (канал ФК).
+    # CHANNEL в prod не участвует (только тестовая площадка).
+    if MODE == "prod":
+        for ch in (CHANNEL_2, CHANNEL_3):
+            if not ch:
+                continue
+            res = tg("sendMessage", chat_id=ch, text=text[:3900],
+                     parse_mode="HTML")
+            if not res.get("ok"):
+                print("Telegram error (" + str(ch) + "):", res)
         return
-    if MODE == "test_live":
-        print("[ТЕСТ-ЛАЙВ] Отправляю в канал:")
-        print(text.replace("<b>", "").replace("</b>", ""))
-    # Маршруты рассылки: реплей — в тестовый CHANNEL, бой — в
-    # CHANNEL_2 + CHANNEL_3 (канал ФК). CHANNEL в prod не участвует.
-    if MODE == "test_live":
-        channels = (CHANNEL,)
-    else:
-        channels = (CHANNEL_2, CHANNEL_3)
-    for ch in channels:
-        if not ch:
-            continue
-        res = tg("sendMessage", chat_id=ch, text=text[:3900],
-                 parse_mode="HTML")
-        if not res.get("ok"):
-            print("Telegram error (" + str(ch) + "):", res)
-        elif MODE == "test_live":
-            print("[ТЕСТ-ЛАЙВ] Отправлено в", str(ch) + ": да")
+    # test_log и test_live: посты только в лог, канал не трогаем
+    print("[ТЕСТ] Сообщение НЕ отправлено в канал:")
+    print(text.replace("<b>", "").replace("</b>", ""))
 
 
 def html_to_md(raw):
@@ -1512,7 +1507,7 @@ def started_post_text(t1, t2):
 
 
 def load_page_bundle(match_url):
-    """Общая загрузка страницы матча для обоих тестовых режимов:
+    """Общая загрузка страницы матча для тестовых режимов:
     маркдаун, полный HTML, команды, шапка (дата/время/локация),
     таблица, протокол, состав. Возвращает словарь или None."""
     global OUR_IS_HOME
@@ -1561,35 +1556,11 @@ def load_page_bundle(match_url):
             "lineup": lineup}
 
 
-def test_mode():
-    """Тестовый прогон на сыгранном матче: только лог."""
-    b = load_page_bundle(MATCH_URL)
-    if not b:
-        return
-    events = build_events(b["md"], b["html"], b["proto"], b["lineup"],
-                          b["t1"], b["t2"])
-    for e in events:
-        info = e["player"]
-        if e.get("assist"):
-            info += " (пас: " + e["assist"] + ")"
-        print("СОБЫТИЕ:", e["et"], str(e["minute"]) + "'",
-              info, e["score"], "| наши:", e["ours"])
-    fs = final_score_from_page(b["md"], b["t1"], b["t2"]) \
-        or html_score(b["html"], b["t1"], b["t2"])
-    print("Фолбэк счёта из шапки:", fs)
-    if pg is not None:
-        st = {"seen": [], "last_tpl": None, "last_closer": None,
-              "season_stats": {}, "stats_synced_match_urls": []}
-        sync_stats_safe(st, match_url=MATCH_URL)
-        post_events(events, st, MATCH_URL, do_send=False)
-    else:
-        print("postgen.py не найден — посты не собраны")
-
-
 def replay_full():
     """Реплей полного матч-дня на сыгранном матче: все посты боевого
-    режима в боевом порядке уходят в канал. Данные — реальные, со
-    страницы реплея: шапка, таблица, протокол, состав, заявка."""
+    режима в боевом порядке печатаются в лог (канал не трогаем).
+    Данные — реальные, со страницы реплея: шапка, таблица, протокол,
+    состав, заявка."""
     b = load_page_bundle(MATCH_URL)
     if not b:
         return
@@ -1669,8 +1640,8 @@ def clear_match_cache(st0):
 def main():
     print("ВЕРСИЯ КОДА:", VERSION)
     print("Режим:", {"prod": "БОЕВОЙ",
-                     "test_log": "ТЕСТ (только лог)",
-                     "test_live": "ТЕСТ-ЛАЙВ (реплей матч-дня в канал)"
+                     "test_log": "БОЕВОЙ, посты только в лог",
+                     "test_live": "РЕПЛЕЙ, посты только в лог"
                      }[MODE])
     print("Telegram API через:", TG_API.rstrip("/")
           if TG_API.rstrip("/") != "https://api.telegram.org"
@@ -1729,7 +1700,8 @@ def main():
             if ts and time.time() - ts < 7200:
                 print("Матч в кэше без даты — на сайте он ещё не назначен,"
                       " перепроверим через",
-                      format((7200 - (time.time() - ts)) / 60, ".0f"), "минут")
+                      format((7200 - (time.time() - ts)) / 60, ".0f"),
+                      "минут")
                 return
             print("Матч в кэше без даты — перепроверяем календарь")
             clear_match_cache(st0)
@@ -1912,7 +1884,8 @@ def main():
         old = {k: st[k] for k in STATS_KEYS if k in st}
         old.update({k: st[k] for k in ("match_url", "match_url_date",
                                        "match_mdate", "match_time",
-                                       "match_venue", "fetch_path") if k in st})
+                                       "match_venue",
+                                       "fetch_path") if k in st})
         st = {"seen": [], "started": False, "final": False,
               "score": [0, 0], "match_date": tk}
         st.update(old)
@@ -2111,8 +2084,9 @@ def main():
                         our_team = t1 if OUR_IS_HOME else t2
                         opp_team = t2 if our_team == t1 else t1
                         send(final_post_text(sc, our_team, opp_team))
-                        # Финальный синк: заявка уже включает сыгранный матч
-                        sync_stats_safe(st, force=True, match_url=match_url)
+                        # Финальный синк: заявка включает сыгранный матч
+                        sync_stats_safe(st, force=True,
+                                        match_url=match_url)
                         return
                 else:
                     print("Финал отложен: счёт не определён — ждём минуту")
@@ -2167,6 +2141,8 @@ def main():
 
 if __name__ == "__main__":
     try:
+        # Реплей — отдельная ветка: он не должен запускать боевой
+        # матч-день по календарю. test_log и prod идут через main().
         if MODE == "test_live":
             replay_full()
         else:
