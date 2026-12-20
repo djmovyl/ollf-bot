@@ -6,7 +6,21 @@ on:
     # Дни недели: 5=пятница, 6=суббота, 0=воскресенье.
     # Cron считается по UTC: покрытие = МСК пт 03:00 — МСК пн 03:00.
     - cron: "*/10 * * * 5,6,0"
-  workflow_dispatch:         # ручной запуск: тихий тест (только лог)
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Режим запуска"
+        type: choice
+        required: true
+        default: "test_log"
+        options:
+          - prod        # боевой: реальные посты в канал
+          - test_log    # боевой сценарий, но посты только в лог
+          - test_live   # реплей указанного матча, посты только в лог
+      match_url:
+        description: "URL матча для реплея (только для test_live, можно пусто)"
+        required: false
+        default: ""
 
 concurrency:
   group: bot-run
@@ -40,10 +54,12 @@ jobs:
       - name: Run bot
         run: python bot.py
         env:
-          # Ручной запуск: тихий test_log — разбор тестового матча,
-          # посты только в лог. Плановый запуск по cron: боевой prod
-          # с реальной публикацией в канал.
+          # Ручной запуск: режим из выпадающего списка (по умолчанию
+          # test_log — полный боевой сценарий, посты только в лог).
+          # Плановый запуск по cron: боевой prod с постами в канал.
           BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'prod' }}
+          # URL матча для реплея: подставляется только при ручном запуске
+          BOT_TEST_MATCH: ${{ github.event_name == 'workflow_dispatch' && inputs.match_url || '' }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
           CHANNEL_2: ${{ secrets.CHANNEL_2 }}
