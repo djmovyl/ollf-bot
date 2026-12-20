@@ -43,7 +43,7 @@ jobs:
           # Ручной запуск: тихий test_log — разбор тестового матча,
           # посты только в лог. Плановый запуск по cron: боевой prod
           # с реальной публикацией в канал.
-          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_log' || 'prod' }}
+          BOT_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'prod' }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL: ${{ secrets.CHANNEL }}
           CHANNEL_2: ${{ secrets.CHANNEL_2 }}
