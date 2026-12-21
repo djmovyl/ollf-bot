@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.56 (21.12.2026)"
+VERSION = "bot-2.57 (21.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -51,6 +51,15 @@ LIVE_POLL_SEC = 60
 # Цикл теперь не закрывается на tend — он ждёт подтверждения финала,
 # чтобы финальный пост не уезжал на вечер при редких крон-прогонах.
 LIVE_LOOP_LIMIT_MIN = 150
+# Экономия ключа Jina в живом цикле: полный HTML — самая дорогая
+# страница, перечитываем его раз в HTML_REREAD_MIN минут; md нужен
+# только для шапки и финального счёта — раз в MD_REREAD_MIN минут.
+# Протокол — главный источник событий, перечитывается каждую итерацию.
+HTML_REREAD_MIN = 5
+MD_REREAD_MIN = 15
+# Кэш турнирной таблицы: страница таблиц — самая дорогая в пайплайне,
+# а стендинги нужны только для блока в анонсе. TTL — 48 часов.
+STANDINGS_TTL_H = 48
 VK_TRANSLATION = "https://vkvideo.ru/@club154907309/all"
 # Ссылка на трансляцию: берём из секрета STREAM_URL, если задан,
 # иначе — запасная ссылка на канал VK
@@ -79,6 +88,10 @@ _DEBUG_DUMPED = {"events": False, "lineups": False, "score": False}
 # Кулдаун траты ключа Jina в обходе кэша: живой цикл не должен
 # выжигать ключ каждую минуту при упорных заглушках
 _LAST_KEY_TS = {"ts": 0.0}
+
+# Счётчик трат ключа за прогон: печатаем в итерациях живого цикла
+# и в конце реплея — единица сверки с расходом в кабинете Jina
+_KEY_SPENDS = {"n": 0}
 
 # Служебные константы для регулярок: избегаем опасных последовательностей
 BS = chr(92)
@@ -388,6 +401,7 @@ def jina_reader(url, html=False, no_cache=False, must_contain=None):
                 if r.status_code == 200 and r.text.strip():
                     if with_key:
                         _LAST_KEY_TS["ts"] = time.time()
+                        _KEY_SPENDS["n"] += 1
                     # Маркер настоящей страницы проверяем здесь:
                     # так заглушка с ключом помечается кулдауном
                     if must_contain \
@@ -642,6 +656,32 @@ def standings_block(standings, t1, t2):
 
     return ("📊 <b>Турнирное положение</b>\n\n🔵 " + ln(our_team, our)
             + "\n⚪ " + ln(opp_team, opp))
+def standings_with_cache(st, t1, t2):
+    """Standings с кэшем в состоянии: страница таблиц — самая дорогая
+    в пайплайне (~780 КБ), а стендинги нужны только для блока в анонсе.
+    Кэш годен STANDINGS_TTL_H часов и переживает ежедневный сброс
+    состояния. Принимается, только если обе команды совпадают."""
+    cache = st.get("standings_cache") or {}
+    if (cache.get("data") and cache.get("ts")
+            and time.time() - cache["ts"] < STANDINGS_TTL_H * 3600
+            and set(cache.get("teams") or []) >= {t1, t2}):
+        age_h = (time.time() - cache["ts"]) / 3600
+        print("Таблица из кэша (возраст", format(age_h, ".1f"),
+              "ч) — страницу не качаем, экономим токены")
+        return cache["data"]
+    tmd = tables_text()
+    data = parse_standings(tmd, t1, t2) if tmd else {}
+    if data and len(data) == 2:
+        st["standings_cache"] = {"data": data, "ts": time.time(),
+                                 "teams": [t1, t2]}
+        try:
+            save_state(st)
+            print("Таблица скачана и закэширована (TTL",
+                  STANDINGS_TTL_H, "ч)")
+        except Exception:
+            pass
+    return data
+
 
 
 def pin_tokens(text):
@@ -1596,8 +1636,7 @@ def load_page_bundle(match_url):
     time_str = "уточняется"
     if mtime:
         time_str = format(mtime[0], "02d") + ":" + format(mtime[1], "02d")
-    tmd = tables_text()
-    standings = parse_standings(tmd, t1, t2) if tmd else {}
+    standings = standings_with_cache(load_state(), t1, t2)
     proto = jina(match_url + "?active=protocol")
     lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
     if lineup:
@@ -1681,6 +1720,7 @@ def replay_full():
     send(final_post_text(sc, our_team, opp_team))
     # Финальный синк: страница заявки уже включает сыгранный матч
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
+    print("Трат ключа Jina за реплей:", _KEY_SPENDS["n"])
 
 
 def clear_match_cache(st0):
@@ -1943,7 +1983,8 @@ def main():
         old.update({k: st[k] for k in ("match_url", "match_url_date",
                                        "match_mdate", "match_time",
                                        "match_venue",
-                                       "fetch_path") if k in st})
+                                       "fetch_path",
+                                       "standings_cache") if k in st})
         st = {"seen": [], "started": False, "final": False,
               "score": [0, 0], "match_date": tk}
         st.update(old)
@@ -1997,10 +2038,8 @@ def main():
     if now < ann_until and now >= ann_from and st.get("announced") != tk:
         standings_text = ""
         try:
-            tmd = tables_text()
-            if tmd:
-                standings = parse_standings(tmd, t1, t2)
-                standings_text = standings_block(standings, t1, t2)
+            standings = standings_with_cache(st, t1, t2)
+            standings_text = standings_block(standings, t1, t2)
         except Exception:
             print("Ошибка блока таблиц (продолжаем):")
             print(traceback.format_exc())
@@ -2045,6 +2084,7 @@ def main():
     # пост на вечер. Параллельные крон-прогоны стоят в очереди
     # (concurrency group) и после завершения цикла увидят final=True
     # и выйдут без дублей.
+    iter_n = 0
     loop_deadline = now + timedelta(minutes=LIVE_LOOP_LIMIT_MIN)
     prev_sig = None
     stale_rounds = 0
@@ -2145,6 +2185,8 @@ def main():
                         # Финальный синк: заявка включает сыгранный матч
                         sync_stats_safe(st, force=True,
                                         match_url=match_url)
+                        print("Трат ключа Jina за прогон:",
+                              _KEY_SPENDS["n"])
                         return
                 else:
                     print("Финал отложен: счёт не определён — ждём минуту")
@@ -2169,27 +2211,42 @@ def main():
         # nonce мимо кэша (иначе живая лента замирает на старом
         # снимке страницы, как случилось в матч-дне 20.12)
         time.sleep(LIVE_POLL_SEC)
+        iter_n += 1
         bypass_now = force_bypass
         force_bypass = False
-        nmd = jina(match_url, must_contain="teams/application",
-                   no_cache=bypass_now)
-        if nmd:
-            md = nmd
-        nhtml = jina_full_html(match_url, no_cache=bypass_now)
-        if nhtml:
-            html = nhtml
+        # Протокол — каждую итерацию: главный источник событий,
+        # лаг поста — до минуты
         nproto = jina(match_url + "?active=protocol", no_cache=bypass_now)
         if nproto:
             proto = nproto
-        sig = (hashlib.md5((nproto or "").encode("utf-8", "ignore"))
-               .hexdigest()
-               + "|" + hashlib.md5((nhtml or "").encode("utf-8", "ignore"))
-               .hexdigest())
-        if sig == prev_sig:
-            stale_rounds += 1
-        else:
-            stale_rounds = 0
-        prev_sig = sig
+        # Полный HTML — раз в HTML_REREAD_MIN минут (самая дорогая
+        # страница); при байпасе не откладываем: карточки различаются
+        # только по HTML
+        nhtml = ""
+        if bypass_now or iter_n % HTML_REREAD_MIN == 0:
+            nhtml = jina_full_html(match_url, no_cache=bypass_now)
+            if nhtml:
+                html = nhtml
+        # md — раз в MD_REREAD_MIN минут: нужен для шапки и финального
+        # счёта; в финале свежий HTML важнее, поэтому md не спешим
+        if bypass_now or iter_n % MD_REREAD_MIN == 0:
+            nmd = jina(match_url, must_contain="teams/application",
+                       no_cache=bypass_now)
+            if nmd:
+                md = nmd
+        # Застой считаем только по протоколу: он перечитывается каждую
+        # итерацию, а HTML и md вне своего графика пустые — включать их
+        # в сигнатуру давало бы ложный «застой» каждые 3-4 минуты
+        if nproto:
+            sig = hashlib.md5(
+                nproto.encode("utf-8", "ignore")).hexdigest()
+            if sig == prev_sig:
+                stale_rounds += 1
+            else:
+                stale_rounds = 0
+            prev_sig = sig
+        if _KEY_SPENDS["n"]:
+            print("Трат ключа Jina за прогон:", _KEY_SPENDS["n"])
         if stale_rounds >= 3:
             stale_rounds = 0
             force_bypass = True
