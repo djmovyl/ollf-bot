@@ -267,16 +267,26 @@ def send(text):
 def html_to_md(raw):
     """Сырой HTML в грубый маркдаун — общий конвертер для воркера,
     прокси и прямого запроса (ссылки и списки, как у Jina).
-    Ссылки собираем в формат Jina [текст](адрес) — на этом формате
-    настроены все разборщики. Раньше после текста ссылки ставился
-    закрывающий \(RP\) вместо \(RB\) и получалась склейка
-    [текст)(адрес) — на ней ломались команды, составы, события и счёт.
-    Баг всплыл, когда анти-бот ОЛЛФ пропустил первый прямой запрос."""
+    Ссылки собираем в формат Jina [текст](адрес), при этом
+    ОТНОСИТЕЛЬНЫЕ адреса дополняем до абсолютных: в сыром HTML ОЛЛФ
+    ссылки идут как '/match/123' и '/tournament/.../teams/application',
+    а все разборщики (find_our_match, PAT_TEAM, parse_team_ids)
+    ждут полный 'https://ollf.ru/...'. Без этой правки прямая загрузка
+    скачала календарь, но матч в нём не нашёлся."""
     s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw,
                flags=re.I | re.S)
+
+    def _abs_link(m):
+        href = m.group(1)
+        if href.startswith("//"):
+            href = "https:" + href
+        elif href.startswith("/"):
+            href = "https://ollf.ru" + href
+        text = re.sub(r"<[^>]*>", "", m.group(2)).strip()
+        return "[" + text + "](" + href + ")"
+
     s = re.sub(r"<a\s+[^>]*href\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
-               lambda m: LB + re.sub(r"<[^>]*>", "", m.group(2)).strip()
-               + RB + LP + m.group(1) + RP, s, flags=re.I | re.S)
+               _abs_link, s, flags=re.I | re.S)
     s = re.sub(r"<(br|/p|/li|/tr|/h[1-6])[^>]*>", "\n", s, flags=re.I)
     s = re.sub(r"<li[^>]*>", "* ", s, flags=re.I)
     s = re.sub(r"<img[^>]*>", " ", s, flags=re.I)
