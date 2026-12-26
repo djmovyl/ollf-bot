@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.64 (27.12.2026)"
+VERSION = "bot-2.65 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -76,8 +76,11 @@ IMG_MD = re.compile(
 PAT_LINK = re.compile(
     LB + "([^" + RB + "]*)" + RB + LP + "[^" + RP + "]*" + RP)
 # v2.64: маркер пункта списка [-*] — Firecrawl использует '- '
+# Опциональная ссылка-картинка внутри текста ссылки (v2.65): запись
+# игрока Firecrawl после склейки содержит '[![Фото](img) Имя Фамилия]'
+OPT_IMG = ("!" + LB + "[^" + RB + "]*" + RB + LP + "[^" + RP + "]*" + RP)
 PAT_P = re.compile(
-    r"[-*]\s+(\d{1,2})\s+" + LB + r"\s*"
+    r"[-*]\s+(\d{1,2})\s+" + LB + "(?:" + OPT_IMG + r")?\s*"
     + "(" + NAME + r")\s+(" + NAME + r")"
     + r"([^" + RB + "]*)" + RB + LP
     + r"\s*https://ollf\.ru/player/", re.I)
@@ -351,7 +354,7 @@ DUP_SEQ = re.compile(r"\b(.+?)\s+\1\b")
 # v2.64: ссылка, разорванная Firecrawl по строкам:
 # '[Имя\n[](url)' -> '[Имя](url)'
 BROKEN_LINK = re.compile(
-    r"\[([^\[\]!][^\[\]]*)\n\s*\[\]\(([^)]+)\)")
+    r"\[([^\[\]!][^\[\]]*)\n\s*[^\[\(\n]*\[\]\(([^)]+)\)")
 
 
 def fc_md_clean(s):
@@ -790,7 +793,7 @@ def standings_block(standings, t1, t2):
         else:
             s += (" (" + str(d["games"]) + " "
                   + plural(d["games"], "игра", "игры", "игр") + ")")
-        return "• " + s
+        return s
 
     return ("📊 <b>Турнирное положение</b>\n\n🔵 " + ln(our_team, our)
             + "\n⚪ " + ln(opp_team, opp))
@@ -1134,11 +1137,28 @@ def send_lineup(players):
          + "\n".join(lines) + "\n\nВ бой, ITPROVIDER! 💪")
 
 
+def _events_zone(md):
+    """Зона событий в маркдауне: от 'События матча' до 'О турнире'
+    (v2.65) — боковые блоки со счётом '40 20' и чужими командами
+    не попадают в парсер."""
+    zone = md or ""
+    idx = zone.find("События матча")
+    if idx > 0:
+        zone = zone[idx:]
+    end = zone.find("О турнире")
+    if end > 0:
+        zone = zone[:end]
+    return zone
+
+
 def md_events(md):
     """События в строчном формате (Jina, worker-HTML): минута, игроки
-    и счёт в одной строке."""
+    и счёт в одной строке. v2.65: зона ограничена, минута > 60 и счёт
+    > 15 отбрасываются (защита от боковых блоков страницы), имена
+    берутся прежде всего из ссылок на игроков."""
+    zone = _events_zone(md)
     out, score = [], [0, 0]
-    for raw in (md or "").splitlines():
+    for raw in zone.splitlines():
         s = raw.strip()
         # События идут списком и таблицей — снимаем ячейки
         if "|" in s:
@@ -1148,10 +1168,16 @@ def md_events(md):
             continue
         sec = int(m.group(2)) if m.group(2) else 0
         minute = int(m.group(1)) + (1 if sec > 0 else 0)
+        if minute > 60:
+            continue
         tstr = m.group(0)
         clean = IMG_MD.sub(" ", s)
-        players = [c.strip() for c in find_brackets(clean)
-                   if NAME_RE.fullmatch(c.strip())]
+        players = [mm.group(1).strip() for mm in re.finditer(
+            LB + r"(" + NAME + r"\s+" + NAME + r")" + RB + LP
+            + r"\s*https://ollf\.ru/player/", clean)]
+        if not players:
+            players = [c.strip() for c in find_brackets(clean)
+                       if NAME_RE.fullmatch(c.strip())]
         if not players:
             players = [p.group(0)
                        for p in NAME_RE.finditer(clean[m.end():])]
@@ -1161,6 +1187,10 @@ def md_events(md):
         if not ms:
             for ms in SCORE_ANY.finditer(clean):
                 pass
+        if ms:
+            nh, na = int(ms.group(1)), int(ms.group(2))
+            if nh > 15 or na > 15:
+                ms = None
         if ms:
             nh, na = int(ms.group(1)), int(ms.group(2))
             if nh > score[0]:
@@ -1182,6 +1212,7 @@ def md_events(md):
             et = "card"
         else:
             et = "unknown"
+            print("НЕОПОЗНАННОЕ СОБЫТИЕ (для отладки):", s[:500])
         out.append({"et": et, "minute": minute, "tstr": tstr,
                     "players": players, "score": score[:],
                     "scoring": scoring})
@@ -1220,10 +1251,7 @@ def md_events_fc(md):
     пропускаются."""
     if not md:
         return []
-    zone = md
-    idx = md.find("События матча")
-    if idx > 0:
-        zone = md[idx:]
+    zone = _events_zone(md)
     zone = _merge_broken_links(fc_fix_md(zone))
     out = []
     cur_min = None
@@ -1251,6 +1279,9 @@ def md_events_fc(md):
         if m:
             sec = int(m.group(2)) if m.group(2) else 0
             minute = int(m.group(1)) + (1 if sec > 0 else 0)
+            if minute > 60:
+                cur_min = None
+                continue
             if cur_min is not None and minute != cur_min and players \
                     and score:
                 emit(cur_min, players, score)
@@ -1260,8 +1291,12 @@ def md_events_fc(md):
             continue
         if cur_min is None:
             continue
-        names = [c.strip() for c in find_brackets(s)
-                 if NAME_RE.fullmatch(c.strip())]
+        names = [mm.group(1).strip() for mm in re.finditer(
+            LB + r"(" + NAME + r"\s+" + NAME + r")" + RB + LP
+            + r"\s*https://ollf\.ru/player/", s)]
+        if not names:
+            names = [c.strip() for c in find_brackets(s)
+                     if NAME_RE.fullmatch(c.strip())]
         if names:
             for n in names:
                 if n not in players:
@@ -1272,8 +1307,12 @@ def md_events_fc(md):
                 score = None
             continue
         sm = re.search(r"\b(\d{1,2})\s*:\s*(\d{1,2})\b", s)
+        sc = None
         if sm and not names:
             sc = [int(sm.group(1)), int(sm.group(2))]
+            if sc[0] > 15 or sc[1] > 15:
+                sc = None
+        if sc:
             if players:
                 emit(cur_min, players, sc)
                 players = []
@@ -1652,8 +1691,7 @@ def post_events(events, st, match_url, do_send=True):
                     raise RuntimeError("postgen недоступен")
                 if ev["et"] == "goal":
                     cur = ev["score"]
-                    our, opp = ((cur[0], cur[1]) if OUR_IS_HOME
-                                else (cur[1], cur[0]))
+                    our, opp = cur[0], cur[1]
                     post = pg.build_goal_post(
                         st, scored=ev["ours"], scorer=ev["player"],
                         assister=ev.get("assist"), minute=ev["minute"],
@@ -1670,8 +1708,7 @@ def post_events(events, st, match_url, do_send=True):
                         match_url=match_url)
                 elif ev["et"] == "autogoal":
                     cur = ev["score"]
-                    our, opp = ((cur[0], cur[1]) if OUR_IS_HOME
-                                else (cur[1], cur[0]))
+                    our, opp = cur[0], cur[1]
                     post = pg.build_autogoal_post(st, ev["ours"],
                                                   ev["minute"], our, opp)
                 elif ev["et"] in ("yellow", "red"):
@@ -1694,7 +1731,7 @@ def post_events(events, st, match_url, do_send=True):
                 st["seen"].append(eid)
         if ev["et"] in ("goal", "autogoal"):
             cur = ev["score"]
-            o, p = (cur[0], cur[1]) if OUR_IS_HOME else (cur[1], cur[0])
+            o, p = cur[0], cur[1]
             if o > p:
                 we_led = True
             prev_our, prev_opp = o, p
