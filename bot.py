@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.58 (26.12.2026)"
+VERSION = "bot-2.59 (26.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -22,11 +22,19 @@ JINA_KEY = os.environ.get("JINA_API_KEY", "")
 # Бесплатные пути (воркер, прокси, direct, анонимный Jina) — всегда
 # первыми; Firecrawl включается, только если они отдали заглушки
 FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
-FIRECRAWL_API = "https://api.firecrawl.dev/v1/scrape"
+# Эндпоинты Firecrawl по приоритету: v2 актуален, v1 — запасной
+# (раньше стоял один v1 и API отвечал 410 Gone)
+FIRECRAWL_APIS = ["https://api.firecrawl.dev/v2/scrape",
+                  "https://api.firecrawl.dev/v1/scrape"]
 # Бюджет платных трат за прогон: живой цикл перечитывает страницы
 # каждую минуту — без бюджета упорные заглушки сожгли бы кредиты.
 # После исчерпания ступень молчит до конца прогона
 FIRECRAWL_MAX_PER_RUN = 15
+# Фото анонса: URL картинки из секрета ANNOUNCE_PHOTO (обновляется
+# раз в неделю) или локальный файл assets/preview.jpg в репозитории.
+# Локальный файл имеет приоритет — его видно сразу в git
+ANNOUNCE_PHOTO_URL = os.environ.get("ANNOUNCE_PHOTO", "").strip()
+ANNOUNCE_PHOTO_FILE = "assets/preview.jpg"
 CALENDAR_URL = "https://ollf.ru/tournament/1067343/calendar"
 TABLES_URL = "https://ollf.ru/tournament/1067343/tables"
 OUR_KEY = "ITPROVIDER"
@@ -264,6 +272,73 @@ def send(text):
     print(text.replace("<b>", "").replace("</b>", ""))
 
 
+def announce_photo():
+    """Источник фото анонса: локальный файл assets/preview.jpg, если
+    он есть в репозитории, иначе URL из секрета ANNOUNCE_PHOTO.
+    Пустая строка — анонс без фото (обычный текст)."""
+    if os.path.exists(ANNOUNCE_PHOTO_FILE):
+        return ANNOUNCE_PHOTO_FILE
+    return ANNOUNCE_PHOTO_URL
+
+
+def _send_photo_to(ch, photo, caption):
+    """sendPhoto в один канал. photo — URL (Telegram скачает сам)
+    или локальный файл (multipart). Возвращает ответ Telegram."""
+    data = {"chat_id": ch, "parse_mode": "HTML"}
+    if caption:
+        data["caption"] = caption[:1024]
+    if photo.startswith("http"):
+        return requests.post(
+            TG_API.rstrip("/") + "/bot" + TOKEN + "/sendPhoto",
+            data=data, timeout=60,
+            headers={"x-proxy-secret": TG_PROXY_SECRET}).json()
+    with open(photo, "rb") as f:
+        return requests.post(
+            TG_API.rstrip("/") + "/bot" + TOKEN + "/sendPhoto",
+            data=data, files={"photo": f}, timeout=120,
+            headers={"x-proxy-secret": TG_PROXY_SECRET}).json()
+
+
+def send_with_photo(text, photo):
+    """Анонс с фото: фото вложением, текст — подписью (лимит 1024)
+    или отдельным сообщением, если длиннее. Если фото не ушло —
+    канал получает обычный текст, анонс не теряется ни при каких
+    обстоятельствах."""
+    if not photo:
+        send(text)
+        return
+    if MODE != "prod":
+        print("[ТЕСТ] Анонс с фото НЕ отправлен в канал:")
+        print(text.replace("<b>", "").replace("</b>", ""))
+        return
+    caption = text if len(text) <= 1024 else ""
+    for ch in (CHANNEL_2, CHANNEL_3):
+        if not ch:
+            continue
+        sent = False
+        try:
+            res = _send_photo_to(ch, photo, caption)
+            if res.get("ok"):
+                sent = True
+                if not caption:
+                    # Подпись не влезла: фото отдельно, текст следом
+                    time.sleep(2)
+                    r2 = tg("sendMessage", chat_id=ch, text=text[:3900],
+                            parse_mode="HTML")
+                    if not r2.get("ok"):
+                        print("Telegram error (" + str(ch) + "):", r2)
+            else:
+                print("sendPhoto error (" + str(ch) + "):", res)
+        except Exception as e:
+            print("sendPhoto error (" + str(ch) + "):", e)
+        if not sent:
+            # Фолбэк: текст без фото — анонс всё равно выходит
+            res = tg("sendMessage", chat_id=ch, text=text[:3900],
+                     parse_mode="HTML")
+            if not res.get("ok"):
+                print("Telegram error (" + str(ch) + "):", res)
+
+
 def html_to_md(raw):
     """Сырой HTML в грубый маркдаун — общий конвертер для воркера,
     прокси и прямого запроса (ссылки и списки, как у Jina).
@@ -364,7 +439,10 @@ def firecrawl_scrape(url, fmt, timeout=60):
     'rawHtml'. Возвращает контент или пустую строку.
     Защита кредитов: флаг 402 (кредиты кончились — ступень молчит
     до конца прогона), бюджет трат за прогон FIRECRAWL_MAX_PER_RUN,
-    повторы только после 429 с нарастающей задержкой."""
+    повторы только после 429 с нарастающей задержкой.
+    Эндпоинты перебираются по списку FIRECRAWL_APIS (v2, затем v1):
+    устаревший эндпоинт отвечает 410 — тело ответа печатаем в лог,
+    чтобы ошибки были различимы."""
     if _FC_EXHAUSTED["flag"]:
         return ""
     if not FIRECRAWL_API_KEY:
@@ -378,43 +456,53 @@ def firecrawl_scrape(url, fmt, timeout=60):
     payload = {"url": url, "formats": [fmt], "onlyMainContent": False,
                "waitFor": 3000, "timeout": timeout * 1000}
     for attempt in range(3):
-        try:
-            r = requests.post(FIRECRAWL_API, json=payload,
-                              headers=headers, timeout=timeout + 15)
-        except Exception as e:
-            print("firecrawl error:", e)
-            return ""
-        if r.status_code == 429:
-            wait = 5 * (attempt + 1)
-            print("firecrawl: 429 — ждём", wait, "сек (попытка",
-                  attempt + 1, "из 3)")
-            time.sleep(wait)
+        r = None
+        content = ""
+        for api in FIRECRAWL_APIS:
+            try:
+                r = requests.post(api, json=payload, headers=headers,
+                                  timeout=timeout + 15)
+            except Exception as e:
+                print("firecrawl error:", e)
+                return ""
+            if r.status_code == 429:
+                wait = 5 * (attempt + 1)
+                print("firecrawl: 429 — ждём", wait, "сек (попытка",
+                      attempt + 1, "из 3)")
+                time.sleep(wait)
+                break  # к следующей внешней попытке
+            if r.status_code == 402:
+                _FC_EXHAUSTED["flag"] = True
+                print("firecrawl: 402 — кредиты закончились, ступень "
+                      "отключена до следующего прогона")
+                return ""
+            if r.status_code != 200:
+                print("firecrawl:", api, url, fmt, "->", r.status_code,
+                      "| ответ:", r.text[:200].replace("\n", " "))
+                continue  # пробуем следующий эндпоинт
+            try:
+                data = r.json().get("data", {})
+            except Exception:
+                print("firecrawl: ответ не разобран как JSON")
+                return ""
+            if fmt == "markdown":
+                content = data.get("markdown") or ""
+            else:
+                content = data.get("rawHtml") or data.get("html") or ""
+            _FC_SPENDS["n"] += 1
+            print("firecrawl:", api, url, fmt, "-> 200", len(content),
+                  "| трат за прогон:", _FC_SPENDS["n"])
+            break
+        if content:
+            if len(content) < 500:
+                print("firecrawl: контент подозрительно мал — похоже "
+                      "на заглушку анти-бота")
+                return ""
+            return content
+        # 429 — повторяем внешнюю попытку; прочие ошибки — нет
+        if r is None or r.status_code == 429:
             continue
-        if r.status_code == 402:
-            _FC_EXHAUSTED["flag"] = True
-            print("firecrawl: 402 — кредиты закончились, ступень "
-                  "отключена до следующего прогона")
-            return ""
-        if r.status_code != 200:
-            print("firecrawl:", url, fmt, "->", r.status_code)
-            return ""
-        try:
-            data = r.json().get("data", {})
-        except Exception:
-            print("firecrawl: ответ не разобран как JSON")
-            return ""
-        if fmt == "markdown":
-            content = data.get("markdown") or ""
-        else:
-            content = data.get("rawHtml") or data.get("html") or ""
-        _FC_SPENDS["n"] += 1
-        print("firecrawl:", url, fmt, "-> 200", len(content),
-              "| трат за прогон:", _FC_SPENDS["n"])
-        if not content or len(content) < 500:
-            print("firecrawl: контент подозрительно мал — похоже "
-                  "на заглушку анти-бота")
-            return ""
-        return content
+        return ""
     print("firecrawl: исчерпаны попытки после 429 —", url)
     return ""
 
@@ -436,12 +524,15 @@ def mark_key_fail():
 
 def jina_reader(url, html=False, no_cache=False, must_contain=None):
     """Jina Reader ступенями, ключ — только в крайнем случае:
-    1) до 10 анонимных попыток на исходном адресе (при no_cache=True
+    1) до 2 анонимных попыток на исходном адресе (при no_cache=True
        пропускаем — кэшированная копия не нужна);
-    2) до 10 анонимных попыток с обходом кэша (?r=2 или nonce);
+    2) до 2 анонимных попыток с обходом кэша (?r=2 или nonce);
     3) одна попытка с ключом из секрета JINA_API_KEY — не чаще раза
        в 20 минут после заглушки (кулдаун в состоянии) и не чаще
        раза в 5 минут в режиме no_cache.
+    Попытки сокращены с 10 до 2: при упорной заглушке Firecrawl в
+    конце цепочки надёжнее, чем 20 повторов одного пути (экономия
+    ~3 минут на страницу).
     must_contain проверяется на месте: заглушка с ключом помечается
     как провал ключа — состояние переживает прогоны, крон тоже видит
     кулдаун. 401 и «подозрительно мал» HTML переводят на следующую
@@ -452,10 +543,10 @@ def jina_reader(url, html=False, no_cache=False, must_contain=None):
     h1["Authorization"] = "Bearer " + JINA_KEY
     sep = "&" if "?" in url else "?"
     if no_cache:
-        stages = [("обход кэша", h0, url, 3)]
+        stages = [("обход кэша", h0, url, 2)]
     else:
-        stages = [("исходный", h0, url, 10),
-                  ("обход кэша", h0, url + sep + "r=2", 10)]
+        stages = [("исходный", h0, url, 2),
+                  ("обход кэша", h0, url + sep + "r=2", 2)]
     key_ok = True
     if JINA_KEY:
         try:
@@ -1751,7 +1842,8 @@ def replay_full():
     """Реплей полного матч-дня на сыгранном матче: все посты боевого
     режима в боевом порядке печатаются в лог (канал не трогаем).
     Данные — реальные, со страницы реплея: шапка, таблица, протокол,
-    состав, заявка."""
+    состав, заявка. Анонс при наличии фото (assets/preview.jpg или
+    секрет ANNOUNCE_PHOTO) печатается как «анонс с фото»."""
     b = load_page_bundle(MATCH_URL)
     if not b:
         return
@@ -1763,8 +1855,12 @@ def replay_full():
         standings_text = standings_block(b["standings"], t1, t2)
     post = announcement(opp, b["mdate"], b["time_str"], b["loc"],
                         standings_text)
-    print("---- АНОНС ----")
-    send(post)
+    photo = announce_photo()
+    if photo:
+        print("---- АНОНС (с фото:", photo, ") ----")
+    else:
+        print("---- АНОНС ----")
+    send_with_photo(post, photo)
     time.sleep(3)
     # --- 2. НАПОМИНАНИЕ ЗА ЧАС ---
     print("---- НАПОМИНАНИЕ ЗА ЧАС ----")
@@ -1850,6 +1946,8 @@ def main():
           + str(FIRECRAWL_MAX_PER_RUN) + " трат за прогон)"
           if FIRECRAWL_API_KEY
           else "не задан — только бесплатные пути загрузки")
+    photo = announce_photo()
+    print("Фото анонса:", photo if photo else "не задано — анонс без фото")
     init_path_pref()
     now = datetime.now(MSK)
     tk = now.strftime("%Y-%m-%d")
@@ -2149,7 +2247,7 @@ def main():
         post = announcement(t2 if OUR_IS_HOME else t1,
                             eff_date, TIME_STR, LOCATION, standings_text)
         print("---- АНОНС ----")
-        send(post)
+        send_with_photo(post, announce_photo())
         st["announced"] = tk
         save_state(st)
     # Напоминание за час: уходит в первый прогон от старта до T-62,5 —
