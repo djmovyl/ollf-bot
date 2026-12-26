@@ -8,12 +8,15 @@ bot.py не изменяется: загрузчики, парсеры и send()
 player_numbers.json (база игровых номеров), h2h_years.json (годы
 матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
-v1.25: runner самодостаточен к формату Firecrawl. Локальные
-fc_md_clean, parse_teams/parse_team_ids (по team_id нашей команды)
-и parse_standings/team_row (устойчивы к колонке формы П/В/Н).
-Прежние «Молодость» в заголовке и «FC ITPROVIDER\\ \\ Казань» в
-таблице — следствие зависимости от bot.parse_teams/bot.parse_standings,
-не понимающих формат Firecrawl. Очистка идемпотентна."""
+v1.26: fc_md_clean перевёрнут — сначала снимаются бэкслэш-эскейпы
+(Firecrawl экранирует скобки, на экранированном тексте регэксп
+вложенности не работал), затем разворачиваются вложенные ссылки,
+включая ломаную форму без открывающей скобки внешней ссылки
+('![A](u)](v)'). Имена команд чистятся от экранированных хвостов
+('\\'). Из-за этого сломался и разбор ссылок команд со страницы
+матча: parse_teams_local не видел наш team_id, падал в фолбэк на
+bot.parse_teams, тот брал первую пару ссылок сайдбара — в посте
+появлялась «Молодость». Очистка локальная и идемпотентна."""
 
 import os
 import re
@@ -26,7 +29,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.25 (26.12.2026)"
+VERSION = "opponent-1.26 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -41,23 +44,30 @@ OUR_TEAM_ID = getattr(bot, "OUR_TEAM_ID", 1381365)
 # --- Очистка маркдауна Firecrawl (идемпотентна) --------------------
 
 FC_UNWRAP = re.compile(
-    r"\[!\[([^\]]*)\]\([^)]*\)([^]]*)\]\(([^)]+)\)")
+    r"\[?\s*!\[([^\]]*)\]\([^)]*\)\s*\]?\s*\(([^)]+)\)")
 
 
 def fc_md_clean(s):
-    """[![alt](img)](href) -> [alt](href); снятие бэкслэш-эскейпов.
-    На новом bot.py уже применена внутри — повтор безвреден."""
-    if hasattr(bot, "fc_md_clean"):
-        try:
-            return bot.fc_md_clean(s)
-        except Exception:
-            pass
+    """Маркдаун Firecrawl -> вид парсеров. Порядок операций важен:
+    1) сначала снимаем бэкслэш-эскейпы — Firecrawl экранирует скобки,
+       и на экранированном тексте регэксп вложенности не срабатывает;
+    2) затем разворачиваем вложенные ссылки-картинки, включая ломаную
+       форму без открывающей скобки внешней ссылки:
+       '[![A](u)](v)' и '![A](u)](v)' -> '[A](v)'.
+    Локальная версия всегда применяется: порядок операций в bot.py
+    может отличаться, здесь — канонический. Идемпотентна."""
     if not s:
         return s
-    s = FC_UNWRAP.sub(lambda m: "[" + (m.group(1) + m.group(2)).strip()
-                      + "](" + m.group(3) + ")", s)
-    return re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
-                  r"\1", s)
+    s = re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
+               r"\1", s)
+    s = FC_UNWRAP.sub(lambda m: "[" + m.group(1).strip()
+                      + "](" + m.group(2) + ")", s)
+    return s
+
+
+def _clean_name(nm):
+    """Имя команды: пробелы + экранированные хвосты '\\'.strip()."""
+    return nm.strip().strip("\\").strip()
 
 
 # --- Локальные парсеры команд (по team_id) -------------------------
@@ -81,7 +91,7 @@ def parse_teams_local(md):
         return None, None
     pairs = []
     for m in LOCAL_TEAM_LINK.finditer(md):
-        nm = m.group(1).strip()
+        nm = _clean_name(m.group(1))
         if _name_ok(nm) and (nm, m.group(2)) not in pairs:
             pairs.append((nm, m.group(2)))
     ours = [p for p in pairs if p[1] == str(OUR_TEAM_ID)]
@@ -102,7 +112,7 @@ def parse_teams_local(md):
 def parse_team_ids_local(md):
     ids = {}
     for m in LOCAL_TEAM_LINK.finditer(md):
-        nm = m.group(1).strip()
+        nm = _clean_name(m.group(1))
         if _name_ok(nm) and nm not in ids:
             ids[nm] = int(m.group(2))
     return ids
