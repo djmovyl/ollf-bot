@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.57 (21.12.2026)"
+VERSION = "bot-2.58 (26.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -18,6 +18,15 @@ TG_PROXY_SECRET = os.environ.get("TG_PROXY_SECRET", "")
 # Ключ Jina Reader: страховой режим. Анонимный доступ пробуем первым,
 # с ключом — только когда обе анонимные ступени не взяли
 JINA_KEY = os.environ.get("JINA_API_KEY", "")
+# Ключ Firecrawl: платная резервная ступень после анонимного Jina.
+# Бесплатные пути (воркер, прокси, direct, анонимный Jina) — всегда
+# первыми; Firecrawl включается, только если они отдали заглушки
+FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
+FIRECRAWL_API = "https://api.firecrawl.dev/v1/scrape"
+# Бюджет платных трат за прогон: живой цикл перечитывает страницы
+# каждую минуту — без бюджета упорные заглушки сожгли бы кредиты.
+# После исчерпания ступень молчит до конца прогона
+FIRECRAWL_MAX_PER_RUN = 15
 CALENDAR_URL = "https://ollf.ru/tournament/1067343/calendar"
 TABLES_URL = "https://ollf.ru/tournament/1067343/tables"
 OUR_KEY = "ITPROVIDER"
@@ -89,9 +98,13 @@ _DEBUG_DUMPED = {"events": False, "lineups": False, "score": False}
 # выжигать ключ каждую минуту при упорных заглушках
 _LAST_KEY_TS = {"ts": 0.0}
 
-# Счётчик трат ключа за прогон: печатаем в итерациях живого цикла
+# Счётчик трат ключа Jina за прогон: печатаем в итерациях живого цикла
 # и в конце реплея — единица сверки с расходом в кабинете Jina
 _KEY_SPENDS = {"n": 0}
+
+# Firecrawl: счётчик трат за прогон и флаг исчерпания кредитов (402)
+_FC_SPENDS = {"n": 0}
+_FC_EXHAUSTED = {"flag": False}
 
 # Служебные константы для регулярок: избегаем опасных последовательностей
 BS = chr(92)
@@ -188,8 +201,11 @@ LOCATION = "уточняется"
 TIME_STR = "уточняется"
 
 # Порядок путей загрузки страниц: перебираем по очереди, удачный путь
-# запоминаем в состоянии — следующий прогон начнёт с него
-PATH_PREF = ["worker", "allorigins", "codetabs", "direct", "jina"]
+# запоминаем в состоянии — следующий прогон начнёт с него.
+# Firecrawl — последний путь: платная резервная ступень, включается,
+# только если все бесплатные отдали заглушку анти-бота
+PATH_PREF = ["worker", "allorigins", "codetabs", "direct", "jina",
+             "firecrawl"]
 
 # Крупный счёт: кейкап-цифры. Основная реализация — в postgen,
 # здесь локальный фолбэк на случай, если postgen не найден
@@ -333,6 +349,66 @@ def direct_fetch(url, html=False):
         return ""
 
 
+def firecrawl_scrape(url, fmt, timeout=60):
+    """Платная резервная ступень Firecrawl. fmt: 'markdown' или
+    'rawHtml'. Возвращает контент или пустую строку.
+    Защита кредитов: флаг 402 (кредиты кончились — ступень молчит
+    до конца прогона), бюджет трат за прогон FIRECRAWL_MAX_PER_RUN,
+    повторы только после 429 с нарастающей задержкой."""
+    if _FC_EXHAUSTED["flag"]:
+        return ""
+    if not FIRECRAWL_API_KEY:
+        return ""
+    if _FC_SPENDS["n"] >= FIRECRAWL_MAX_PER_RUN:
+        print("firecrawl: бюджет прогона исчерпан (",
+              FIRECRAWL_MAX_PER_RUN, "трат) — ступень пропущена")
+        return ""
+    headers = {"Authorization": "Bearer " + FIRECRAWL_API_KEY,
+               "Content-Type": "application/json"}
+    payload = {"url": url, "formats": [fmt], "onlyMainContent": False,
+               "waitFor": 3000, "timeout": timeout * 1000}
+    for attempt in range(3):
+        try:
+            r = requests.post(FIRECRAWL_API, json=payload,
+                              headers=headers, timeout=timeout + 15)
+        except Exception as e:
+            print("firecrawl error:", e)
+            return ""
+        if r.status_code == 429:
+            wait = 5 * (attempt + 1)
+            print("firecrawl: 429 — ждём", wait, "сек (попытка",
+                  attempt + 1, "из 3)")
+            time.sleep(wait)
+            continue
+        if r.status_code == 402:
+            _FC_EXHAUSTED["flag"] = True
+            print("firecrawl: 402 — кредиты закончились, ступень "
+                  "отключена до следующего прогона")
+            return ""
+        if r.status_code != 200:
+            print("firecrawl:", url, fmt, "->", r.status_code)
+            return ""
+        try:
+            data = r.json().get("data", {})
+        except Exception:
+            print("firecrawl: ответ не разобран как JSON")
+            return ""
+        if fmt == "markdown":
+            content = data.get("markdown") or ""
+        else:
+            content = data.get("rawHtml") or data.get("html") or ""
+        _FC_SPENDS["n"] += 1
+        print("firecrawl:", url, fmt, "-> 200", len(content),
+              "| трат за прогон:", _FC_SPENDS["n"])
+        if not content or len(content) < 500:
+            print("firecrawl: контент подозрительно мал — похоже "
+                  "на заглушку анти-бота")
+            return ""
+        return content
+    print("firecrawl: исчерпаны попытки после 429 —", url)
+    return ""
+
+
 def mark_key_fail():
     """Ключ Jina вернул заглушку анти-бота — уходим в кулдаун:
     ступень с ключом не пробуем 20 минут (и в этом, и в следующих
@@ -431,7 +507,10 @@ def jina_reader(url, html=False, no_cache=False, must_contain=None):
 
 
 def init_path_pref():
-    """Восстановить порядок путей загрузки из состояния прошлого прогона."""
+    """Восстановить порядок путей загрузки из состояния прошлого прогона.
+    Порядок из старого состояния принимается только при полном
+    совпадении набора путей (список путей расширялся — firecrawl
+    добавлен последним)."""
     global PATH_PREF
     try:
         s = load_state()
@@ -462,7 +541,8 @@ def remember_path(name):
 def jina(url, html=False, must_contain=None, no_cache=False):
     """Общий загрузчик: перебираем пути в запомненном порядке —
     Worker, прокси allorigins, прокси codetabs, прямой запрос,
-    Jina Reader. Имя сохранено, чтобы не править вызовы по всему файлу.
+    Jina Reader, Firecrawl (платная резервная ступень). Имя сохранено,
+    чтобы не править вызовы по всему файлу.
 
     must_contain — маркер настоящей страницы: если его в контенте нет,
     это заглушка анти-бота (прокси отдают её со статусом 200). Такой
@@ -471,7 +551,8 @@ def jina(url, html=False, must_contain=None, no_cache=False):
     ключ кулдауном.
 
     no_cache=True — пробрасывается в jina_reader: живой опрос матч-дня
-    идёт с уникальным nonce, мимо кэша Jina."""
+    идёт с уникальным nonce, мимо кэша Jina. На Firecrawl не влияет:
+    там кэша нет, каждый вызов — свежая загрузка (потому и бюджет)."""
     for name in list(PATH_PREF):
         if name == "worker":
             raw = worker_fetch(url)
@@ -481,19 +562,22 @@ def jina(url, html=False, must_contain=None, no_cache=False):
             raw = codetabs_fetch(url)
         elif name == "direct":
             raw = direct_fetch(url, html=True)
+        elif name == "firecrawl":
+            raw = firecrawl_scrape(url, "rawHtml" if html else "markdown")
         elif name == "jina":
             raw = jina_reader(url, html, no_cache, must_contain)
         else:
             raw = None
         if not raw:
             continue
-        md = raw if (name == "jina" or html) else html_to_md(raw)
+        md = raw if (name in ("jina", "firecrawl") or html) \
+            else html_to_md(raw)
         if must_contain and must_contain.lower() not in md.lower():
             print(name + ": в контенте нет маркера '" + must_contain
                   + "' — похоже на заглушку анти-бота, идём дальше")
             continue
         remember_path(name)
-        return raw if (name == "jina" or html) else md
+        return raw if (name in ("jina", "firecrawl") or html) else md
     return ""
 
 
@@ -501,7 +585,9 @@ def jina_full_html(url, no_cache=False):
     """Полный HTML: пути в запомненном порядке, у каждого — проверка
     на 'подозрительно мал' (защита от заглушек). Для Jina обход кэша
     и ключ уже встроены в jina_reader — здесь просто один вызов.
-    no_cache=True — живой опрос: nonce в каждой попытке."""
+    Firecrawl отдаёт rawHtml с рендерингом JS — для страницы матча
+    этого достаточно. no_cache=True — живой опрос: nonce в каждой
+    попытке (только для Jina)."""
     best = ""
     for name in list(PATH_PREF):
         if name == "worker":
@@ -512,6 +598,8 @@ def jina_full_html(url, no_cache=False):
             raw = codetabs_fetch(url)
         elif name == "direct":
             raw = direct_fetch(url, html=True)
+        elif name == "firecrawl":
+            raw = firecrawl_scrape(url, "rawHtml")
         else:
             raw = jina_reader(url, html=True, no_cache=no_cache)
         if len(raw) >= 50000:
@@ -555,7 +643,8 @@ def html_text(html):
 def tables_text():
     """Текст страницы таблиц: приоритет — полный HTML (порядок
     колонок сохраняется), маркдаун — запасной вариант:
-    он может терять числовые колонки у первой таблицы."""
+    он может терять числовые колонки у первой таблицы.
+    Оба пути включают Firecrawl как резерв — через общий загрузчик."""
     html = jina_full_html(TABLES_URL)
     if len(html) >= 50000:
         return html_text(html)
@@ -681,7 +770,6 @@ def standings_with_cache(st, t1, t2):
         except Exception:
             pass
     return data
-
 
 
 def pin_tokens(text):
@@ -1721,6 +1809,7 @@ def replay_full():
     # Финальный синк: страница заявки уже включает сыгранный матч
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
     print("Трат ключа Jina за реплей:", _KEY_SPENDS["n"])
+    print("Трат Firecrawl за реплей:", _FC_SPENDS["n"])
 
 
 def clear_match_cache(st0):
@@ -1746,6 +1835,11 @@ def main():
           else "напрямую (TG_API_URL не задан!)")
     print("Ключ Jina:", "задан (страховой режим активен)"
           if JINA_KEY else "не задан — только анонимный Jina")
+    print("Ключ Firecrawl:",
+          "задан (резервная платная ступень, бюджет "
+          + str(FIRECRAWL_MAX_PER_RUN) + " трат за прогон)"
+          if FIRECRAWL_API_KEY
+          else "не задан — только бесплатные пути загрузки")
     init_path_pref()
     now = datetime.now(MSK)
     tk = now.strftime("%Y-%m-%d")
@@ -1940,7 +2034,6 @@ def main():
         if cal_venue:
             st0["match_venue"] = cal_venue
         st0.pop("no_match_date", None)
-        st0.pop("match_pending_ts", None)
         save_state(st0)
         return
 
@@ -2187,6 +2280,8 @@ def main():
                                         match_url=match_url)
                         print("Трат ключа Jina за прогон:",
                               _KEY_SPENDS["n"])
+                        print("Трат Firecrawl за прогон:",
+                              _FC_SPENDS["n"])
                         return
                 else:
                     print("Финал отложен: счёт не определён — ждём минуту")
@@ -2247,6 +2342,8 @@ def main():
             prev_sig = sig
         if _KEY_SPENDS["n"]:
             print("Трат ключа Jina за прогон:", _KEY_SPENDS["n"])
+        if _FC_SPENDS["n"]:
+            print("Трат Firecrawl за прогон:", _FC_SPENDS["n"])
         if stale_rounds >= 3:
             stale_rounds = 0
             force_bypass = True
