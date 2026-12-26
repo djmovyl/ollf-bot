@@ -11,11 +11,11 @@ h2h_years.json (годы матчей из блока «Личные встре�
 навсегда) и tables_cache.json (турнирная таблица, TTL 24 часа —
 самая дорогая страница, без кэша съедала сотни тысяч токенов).
 
-Загрузка страниц — двухступенчатая:
-  1) анонимный Jina (бесплатно, без ключа);
-  2) Firecrawl (FIRECRAWL_API_KEY, платные кредиты) — только если
-     Jina вернул заглушку анти-бота или слишком короткий ответ.
-Кредиты Firecrawl тратятся только как резервная ступень."""
+Загрузка страниц — через общий загрузчик bot.jina / bot.jina_full_html
+с полной цепочкой путей: воркер, прокси allorigins/codetabs, прямой
+запрос, анонимный Jina, ключ Jina и Firecrawl (FIRECRAWL_API_KEY)
+как платная резервная ступень. Локальный клиент Firecrawl убран:
+дубликат тратил кредиты в обход общего бюджета и счётчика трат."""
 
 import os
 import re
@@ -30,7 +30,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.23 (26.12.2026)"
+VERSION = "opponent-1.24 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -48,101 +48,28 @@ OUR_ALIASES = ("itprovider", "айти")
 LINK_RE = re.compile(r"!?\[([^\]]+)\]\([^)]*\)")
 
 # ---------------------------------------------------------------------------
-# Загрузка страниц: Jina (аноним) -> Firecrawl (ключ)
+# Загрузка страниц: единая цепочка bot.jina / bot.jina_full_html.
+# Firecrawl встроен в bot.py как последний путь цепочки — локальный
+# дубликат клиента убран: он тратил кредиты в обход общего бюджета
+# и порядка путей. bot.jina возвращает "" при неудаче — приводим к None.
 # ---------------------------------------------------------------------------
 
-FIRECRAWL_API = "https://api.firecrawl.dev/v1/scrape"
-_fc_exhausted = {"flag": False}  # 402 — кредиты кончились, не долбим API
-
-
-def _firecrawl_scrape(url, fmt, timeout=60):
-    """Ступень Firecrawl. fmt: 'markdown' или 'rawHtml'.
-    Возвращает контент или None. Повторы — только после 429."""
-    if _fc_exhausted["flag"]:
-        return None
-    key = os.environ.get("FIRECRAWL_API_KEY", "").strip()
-    if not key:
-        print("firecrawl: FIRECRAWL_API_KEY не задан — ступень пропущена")
-        return None
-    headers = {"Authorization": "Bearer " + key,
-               "Content-Type": "application/json"}
-    payload = {"url": url, "formats": [fmt],
-               "onlyMainContent": False, "waitFor": 3000,
-               "timeout": timeout * 1000}
-    for attempt in range(3):
-        try:
-            r = requests.post(FIRECRAWL_API, json=payload,
-                              headers=headers, timeout=timeout + 15)
-        except Exception as e:
-            print("firecrawl:", url, "ошибка сети:", e)
-            return None
-        if r.status_code == 429:
-            wait = 5 * (attempt + 1)
-            print("firecrawl: 429 — ждём", wait, "сек (попытка",
-                  attempt + 1, "из 3)")
-            time.sleep(wait)
-            continue
-        if r.status_code == 402:
-            _fc_exhausted["flag"] = True
-            print("firecrawl: 402 — кредиты закончились, ступень "
-                  "отключена до следующего прогона")
-            return None
-        if r.status_code != 200:
-            print("firecrawl:", url, fmt, "->", r.status_code)
-            return None
-        try:
-            data = r.json().get("data", {})
-        except Exception:
-            print("firecrawl: ответ не разобран как JSON")
-            return None
-        if fmt == "markdown":
-            content = data.get("markdown") or ""
-        else:
-            content = data.get("rawHtml") or data.get("html") or ""
-        if not content or len(content) < 500:
-            print("firecrawl:", url, fmt, "-> 200", len(content or ""),
-                  "| похоже на заглушку анти-бота")
-            return None
-        print("firecrawl:", url, fmt, "-> 200", len(content),
-              "| ключ | попытка", attempt + 1, "из 3")
-        return content
-    print("firecrawl: исчерпаны попытки после 429 —", url)
-    return None
-
-
 def fetch_md(url, must_contain=None):
-    """Markdown страницы. Сначала анонимный Jina (бесплатно), при
-    заглушке — Firecrawl. must_contain — строка, отсутствие которой
-    считается заглушкой (замена параметра bot.jina). Возвращает
-    контент или None."""
-    md = bot.jina(url, must_contain=must_contain) if must_contain \
-        else bot.jina(url)
-    ok = bool(md) and (must_contain is None or must_contain in md)
-    if ok and (must_contain is not None or len(md) >= 1000):
-        return md
-    if md:
-        print("jina: заглушка/без маркера — переходим на Firecrawl")
-    md = _firecrawl_scrape(url, "markdown")
-    if md and must_contain and must_contain not in md:
-        print("firecrawl: маркер не найден:", must_contain)
-        return None
-    return md or None
+    """Markdown страницы через общий загрузчик bot.jina: воркер,
+    прокси, direct, анонимный Jina, ключ Jina, Firecrawl. must_contain
+    проверяется внутри цепочки — заглушка анти-бота отбрасывается."""
+    return bot.jina(url, must_contain=must_contain) or None
 
 
 def fetch_html(url):
-    """Полный HTML страницы. Сначала bot.jina_full_html (анонимный
-    Jina), при заглушке — Firecrawl rawHtml (рендер JS включён)."""
-    html = bot.jina_full_html(url)
-    if html and len(html) >= 1000:
-        return html
-    if html is not None:
-        print("jina: HTML подозрительно мал — переходим на Firecrawl")
-    return _firecrawl_scrape(url, "rawHtml")
+    """Полный HTML через bot.jina_full_html — тот же порядок путей,
+    с защитой от подозрительно малых ответов."""
+    return bot.jina_full_html(url) or None
 
 
 def tables_text_cached():
     """Турнирная таблица с кэшем на 24 часа — самая тяжёлая страница,
-    без кэша один прогон съедал сотни тысяч токенов Jina."""
+    без кэша один прогон съедал сотни тысяч токенов."""
     try:
         with open(TABLES_FILE) as f:
             c = json.load(f)
