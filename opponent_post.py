@@ -5,17 +5,15 @@ bot.py не изменяется: загрузчики, парсеры и send()
   prod      — пост уходит в CHANNEL_2 + CHANNEL_3 (маршруты bot.py);
   test_log  — только лог (ручная отладка парсеров).
 Состояние: opponent_state.json (флаг отправки, только prod),
-player_numbers.json (база игровых номеров — заполняется из протоколов
-и сохраняется для будущих прогонов, экономит запросы),
-h2h_years.json (годы матчей из блока «Личные встречи» — кэшируются
-навсегда) и tables_cache.json (турнирная таблица, TTL 24 часа —
-самая дорогая страница, без кэша съедала сотни тысяч токенов).
+player_numbers.json (база игровых номеров), h2h_years.json (годы
+матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
-Загрузка страниц — через общий загрузчик bot.jina / bot.jina_full_html
-с полной цепочкой путей: воркер, прокси allorigins/codetabs, прямой
-запрос, анонимный Jina, ключ Jina и Firecrawl (FIRECRAWL_API_KEY)
-как платная резервная ступень. Локальный клиент Firecrawl убран:
-дубликат тратил кредиты в обход общего бюджета и счётчика трат."""
+v1.25: runner самодостаточен к формату Firecrawl. Локальные
+fc_md_clean, parse_teams/parse_team_ids (по team_id нашей команды)
+и parse_standings/team_row (устойчивы к колонке формы П/В/Н).
+Прежние «Молодость» в заголовке и «FC ITPROVIDER\\ \\ Казань» в
+таблице — следствие зависимости от bot.parse_teams/bot.parse_standings,
+не понимающих формат Firecrawl. Очистка идемпотентна."""
 
 import os
 import re
@@ -24,52 +22,104 @@ import time
 import traceback
 from datetime import datetime
 
-# Режим нужно выставить ДО import bot: от него зависят STATE_FILE
-# и маршруты send() внутри bot.py
 MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.24 (26.12.2026)"
+VERSION = "opponent-1.25 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
 TABLES_FILE = "tables_cache.json"
-TABLES_TTL = 24 * 3600  # сутки
+TABLES_TTL = 24 * 3600
 TOURN_ID = bot.CALENDAR_URL.split("/tournament/")[1].split("/")[0]
 FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
-# Как нашу команду пишут в старых матчах: полное имя и бывшее «АйТи».
-# В нижнем регистре — сверяемся вхождением в строку истории
 OUR_ALIASES = ("itprovider", "айти")
-# Собственная регулярка маркдаун-ссылок для истории: не зависим от
-# PAT_LINK из bot.py. При замене добавляем хвостовой пробел: соседние
-# ссылки в маркдауне идут вплотную ('[Волна](u)[10 - 0](u)[АйТи](u)')
-# и без пробела слипаются в 'Волна10 - 0АйТи'
 LINK_RE = re.compile(r"!?\[([^\]]+)\]\([^)]*\)")
+OUR_TEAM_ID = getattr(bot, "OUR_TEAM_ID", 1381365)
 
-# ---------------------------------------------------------------------------
-# Загрузка страниц: единая цепочка bot.jina / bot.jina_full_html.
-# Firecrawl встроен в bot.py как последний путь цепочки — локальный
-# дубликат клиента убран: он тратил кредиты в обход общего бюджета
-# и порядка путей. bot.jina возвращает "" при неудаче — приводим к None.
-# ---------------------------------------------------------------------------
+# --- Очистка маркдауна Firecrawl (идемпотентна) --------------------
+
+FC_UNWRAP = re.compile(
+    r"\[!\[([^\]]*)\]\([^)]*\)([^]]*)\]\(([^)]+)\)")
+
+
+def fc_md_clean(s):
+    """[![alt](img)](href) -> [alt](href); снятие бэкслэш-эскейпов.
+    На новом bot.py уже применена внутри — повтор безвреден."""
+    if hasattr(bot, "fc_md_clean"):
+        try:
+            return bot.fc_md_clean(s)
+        except Exception:
+            pass
+    if not s:
+        return s
+    s = FC_UNWRAP.sub(lambda m: "[" + (m.group(1) + m.group(2)).strip()
+                      + "](" + m.group(3) + ")", s)
+    return re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
+                  r"\1", s)
+
+
+# --- Локальные парсеры команд (по team_id) -------------------------
+
+LOCAL_TEAM_LINK = re.compile(
+    r"\[([^\]!]+?)\]\(https://ollf\.ru/tournament/\d+/"
+    r"teams/application\?team_id=(\d+)")
+
+
+def _name_ok(nm):
+    low = nm.lower()
+    return (nm and not nm.startswith("!") and "image" not in low
+            and not low.endswith((".png", ".jpg")) and len(nm) > 1)
+
+
+def parse_teams_local(md):
+    """Наша команда — по OUR_TEAM_ID, соперник — из той же строки
+    матчас ссылкой match/ либо первая другая. (None, None) — не
+    сработал. bot.parse_teams на Firecrawl отдавал чужую команду."""
+    if not md:
+        return None, None
+    pairs = []
+    for m in LOCAL_TEAM_LINK.finditer(md):
+        nm = m.group(1).strip()
+        if _name_ok(nm) and (nm, m.group(2)) not in pairs:
+            pairs.append((nm, m.group(2)))
+    ours = [p for p in pairs if p[1] == str(OUR_TEAM_ID)]
+    if not ours:
+        return None, None
+    our_name, our_id = ours[0]
+    for line in md.splitlines():
+        if our_name in line and "ollf.ru/match/" in line:
+            for nm, tid in pairs:
+                if tid != our_id and nm in line:
+                    return our_name, nm
+    for nm, tid in pairs:
+        if tid != our_id:
+            return our_name, nm
+    return our_name, None
+
+
+def parse_team_ids_local(md):
+    ids = {}
+    for m in LOCAL_TEAM_LINK.finditer(md):
+        nm = m.group(1).strip()
+        if _name_ok(nm) and nm not in ids:
+            ids[nm] = int(m.group(2))
+    return ids
+
 
 def fetch_md(url, must_contain=None):
-    """Markdown страницы через общий загрузчик bot.jina: воркер,
-    прокси, direct, анонимный Jina, ключ Jina, Firecrawl. must_contain
-    проверяется внутри цепочки — заглушка анти-бота отбрасывается."""
-    return bot.jina(url, must_contain=must_contain) or None
+    raw = bot.jina(url, must_contain=must_contain)
+    return fc_md_clean(raw) or None
 
 
 def fetch_html(url):
-    """Полный HTML через bot.jina_full_html — тот же порядок путей,
-    с защитой от подозрительно малых ответов."""
     return bot.jina_full_html(url) or None
 
 
 def tables_text_cached():
-    """Турнирная таблица с кэшем на 24 часа — самая тяжёлая страница,
-    без кэша один прогон съедал сотни тысяч токенов."""
+    """Кэш хранит уже очищенный текст. После смены формата скачивания
+    старый кэш протухает — удаляется вручную."""
     try:
         with open(TABLES_FILE) as f:
             c = json.load(f)
@@ -92,9 +142,66 @@ def tables_text_cached():
     return md
 
 
-# ---------------------------------------------------------------------------
-# Далее — без изменений логики парсинга, обновлены только вызовы загрузки
-# ---------------------------------------------------------------------------
+# --- Локальный разбор standings (терпит колонку формы) --------------
+
+def _flatten_table(s):
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = s.replace("|", " ").replace("*", " ")
+    return re.sub(r"\s+", " ", s)
+
+
+TEAM_NUM7 = re.compile(
+    r"(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})"
+    r"\s+(\d{1,3})\s*[-–—]\s*(\d{1,3})\s+(\d{1,3})")
+
+
+def _team_row_local(clean, name):
+    """Числа И В Н П МЗ-МП О ищем в окне 400 симв. после имени
+    (пропуская буквы формы). Не нашлось — печатаем окно отладки."""
+    tries = [name]
+    if " Казань" not in name and "Казань" in name:
+        tries.append(name.replace("Казань", "").strip())
+    if " Казань" not in name:
+        tries.append(name + " Казань")
+    last_seen = None
+    for cand in tries:
+        for m in re.finditer(re.escape(cand), clean):
+            last_seen = m.start()
+            before = clean[max(0, m.start() - 8): m.start()]
+            pm = re.search(r"(\d{1,2})\s*$", before)
+            place = int(pm.group(1)) if pm else None
+            after = clean[m.end(): m.end() + 400]
+            fm = TEAM_NUM7.search(after)
+            if fm:
+                return {"place": place,
+                        "games": int(fm.group(1)),
+                        "gf": int(fm.group(5)),
+                        "ga": int(fm.group(6)),
+                        "pts": int(fm.group(7))}
+    if last_seen is not None:
+        print("СТРОКА НЕ РАСПОЗНАНА (для отладки), окно вокруг имени:",
+              clean[max(0, last_seen - 60): last_seen + 250])
+    return None
+
+
+def parse_standings_local(tmd, t1, t2):
+    if not tmd:
+        return {}
+    if "не сформированы" in tmd:
+        print("Таблица: этапы турнира не сформированы — блок опускаем")
+        return {}
+    clean = _flatten_table(tmd)
+    res = {}
+    for team in (t1, t2):
+        row = _team_row_local(clean, team)
+        if row:
+            res[team] = row
+            print("Таблица:", team, "->", row)
+        else:
+            print("Таблица: строка не найдена для", team)
+    return res
+
 
 def load_own():
     try:
@@ -110,8 +217,6 @@ def save_own(s):
 
 
 def load_numbers():
-    """Ручная база номеров: {'Имя Фамилия': номер}. Наполняется
-    из протоколов матчей и может правиться руками."""
     try:
         with open(NUMBERS_FILE) as f:
             return json.load(f)
@@ -128,7 +233,6 @@ def save_numbers(d):
 
 
 def load_years():
-    """Кэш годов матчей истории: {'<id матча>': <год>}."""
     try:
         with open(YEARS_FILE) as f:
             return {str(k): int(v) for k, v in json.load(f).items()}
@@ -138,21 +242,17 @@ def load_years():
 
 def save_years(d):
     try:
-        with open(YEARS_FILE, "w") as f:
+        with open(YEARS_FILE) as f:
             json.dump(d, f)
     except Exception:
         print("Не удалось сохранить годы матчей:", YEARS_FILE)
 
 
 def num_str(x):
-    """Число с русской десятичной запятой: 3.2 -> '3,2'."""
     return format(x, ".1f").replace(".", ",")
 
 
 def h2h_year_of(md):
-    """Год матча со страницы матча: текстовая дата ('27 июля 2025',
-    '27 июл. 2025') или числовая ('27.07.2025', '2025-07-27').
-    None — год не найден (тогда сработает запасная эвристика)."""
     if not md:
         return None
     m = re.search(
@@ -170,12 +270,9 @@ def h2h_year_of(md):
 
 
 def team_results(cal_md, name, today, limit=5):
-    """Прошедшие матчи команды из календаря. Счёт берём ТОЛЬКО из
-    самой строки матча — ячейка-ссылка '[A - B](match_url)'; рядом
-    в календаре живут таблицы МЗ-МП, и поиск по контексту выдавал
-    чужие цифры. Соперник — по team-ссылкам той же строки: первая
-    в строке — хозяин. Сохраняем и ссылку на матч — она нужна для
-    протоколов."""
+    """Прошедшие матчи команды из календаря. Счёт — только из
+    ячейки '[A - B](match_url)'. Соперник — по team-ссылкам той же
+    строки: первая в строке — хозяин."""
     out = []
     tk = (today.year, today.month, today.day)
     lines = cal_md.splitlines()
@@ -196,7 +293,6 @@ def team_results(cal_md, name, today, limit=5):
         other = teams[1] if home else teams[0]
         a, b = int(sm.group(1)), int(sm.group(2))
         mine, his = (a, b) if home else (b, a)
-        # Дата: ближайший заголовок секции выше строки матча
         date = None
         for j in range(i, max(-1, i - 30), -1):
             date = bot.line_date(lines[j].strip(), today)
@@ -214,43 +310,21 @@ def team_results(cal_md, name, today, limit=5):
 
 
 def h2h_info(match_url, our_team):
-    """Личные встречи со вкладки '?active=history'. Блок на сайте
-    агрегирует ВСЮ историю пары команд (прошлые сезоны и другие
-    турниры — например, Кубок Старз), но не саму игру, для которой
-    строится превью. Формат маркдауна подтверждён прогоном: дата и
-    матч идут РАЗНЫМИ строками ('* 27 июл., вс, 14:00' затем
-    '[Волна]...[10 - 0]...[АйТи]...'), поэтому дата запоминается и
-    приклеивается к ближайшей строке матча (не далее 6 строк —
-    защита от протухшей даты). ГОД в строках истории отсутствует и
-    по месяцу не вычисляется (27 июля — 2025-й, 22 сентября —
-    2024-й), поэтому год берём со страницы самого матча: в строке
-    истории есть ссылка ollf.ru/match/<id>, страница скачивается
-    один раз на матч; найденные годы сохраняются в h2h_years.json
-    и в следующих прогонах запроса не требуют. Если год не найден —
-    запасная эвристика по месяцу. Формат строки: '27 июл. 2025,
-    Волна 10 - 0 АйТи'. День недели (пн..вс, с точкой и без) и
-    время в пост не идут. После чистки ссылок вставляем хвостовой
-    пробел (LINK_RE) — иначе соседние ссылки слипаются
-    ('Волна10 - 0АйТи'). В строках истории команды могут писаться
-    короткими именами ('АйТи') — сверяемся по OUR_ALIASES и по
-    словам имени соперника. Хвосты строки ('Кубок Старз,
-    Чемпионат') обрезаем по маркерам названия турнира. Заглушка
-    анти-бота (короткий ответ) добирается не более чем двумя
-    повторными запросами. Возвращает: None — блока истории нет
-    вовсе (дебют); {'rows': []} — блок есть, но не докачался/не
-    распознался (блок опускается, не 'Дебют')."""
+    """Личные встречи со вкладки '?active=history'. None — блока
+    истории нет (дебют); {'rows': []} — блок есть, но не распознался
+    (опускается, не выдаём «Дебют» за сайт). Дата приклеивается к
+    ближайшей строке матча (не далее 6 строк). Год — со страницы
+    матча, кэш в h2h_years.json; иначе эвристика по месяцу."""
     url = match_url + "?active=history"
 
     def stub(x):
         return not x or len(x) < 1000
 
     def links(text):
-        # Хвостовой пробел после каждой ссылки — склейка невозможна
         return LINK_RE.sub(lambda m: m.group(1) + " ", text)
 
     md = fetch_md(url)
     if stub(md):
-        # Заглушка анти-бота: добираем, требуя маркер блока истории
         for _ in range(2):
             md = fetch_md(url, must_contain="личные встречи")
             if not stub(md):
@@ -259,11 +333,14 @@ def h2h_info(match_url, our_team):
         print("Личные встречи: страница не докачалась — блок опускаем")
         return {"rows": []}
     if "личные встречи" not in md.lower():
-        return None  # полноценная страница без истории — дебют
-    t1h, t2h = bot.parse_teams(md)
-    ours_left = any(a in t1h.lower() for a in OUR_ALIASES)
+        return None
+    t1h, t2h = parse_teams_local(md)
+    if not t1h or not t2h:
+        t1h, t2h = bot.parse_teams(md)
+    ours_left = any(a in (t1h or "").lower() for a in OUR_ALIASES)
     other = t2h if ours_left else t1h
-    other_tokens = [w for w in re.split(r"[\s.,—-]+", other.lower())
+    other_tokens = [w for w in
+                    re.split(r"[\s.,—-]+", (other or "").lower())
                     if len(w) >= 4]
     if not other_tokens:
         other_tokens = [other.lower()]
@@ -273,8 +350,6 @@ def h2h_info(match_url, our_team):
     mon_num = {"янв": 1, "фев": 2, "мар": 3, "апр": 4,
                "май": 5, "мая": 5, "июн": 6, "июл": 7, "авг": 8,
                "сент": 9, "окт": 10, "нояб": 11, "дек": 12}
-    # Ядро даты: число + сокращённый месяц ('27 июл'). День недели,
-    # время и год в строках истории не показываются
     date_core_re = re.compile(
         r"\b(\d{1,2})\s+(янв|фев|мар|апр|ма[йя]|июн|июл|авг|сент"
         r"|окт|нояб|дек)[а-яё]*", re.I)
@@ -290,8 +365,7 @@ def h2h_info(match_url, our_team):
     def core_str_of(dc):
         return str(int(dc.group(1))) + " " + dc.group(2).lower() + "."
 
-    found = []  # {'mid': id матча или None, 'date': '27 июл.' или '',
-                #  'body': 'Волна 10 - 0 АйТи'}
+    found = []
     seen_mids = set()
     pending = ""
     pending_age = 0
@@ -307,7 +381,6 @@ def h2h_info(match_url, our_team):
                      and any(t in low for t in other_tokens))
         dc = date_core_re.search(s)
         if dc and not sm:
-            # Строка-заголовок с датой: запоминаем до строки матча
             pending = core_str_of(dc)
             pending_age = 0
             continue
@@ -320,9 +393,7 @@ def h2h_info(match_url, our_team):
                 seen_mids.add(mid)
             part = s
             if dc:
-                # Дата уже в строке — вырезаем её
                 part = s[:dc.start()] + s[dc.end():]
-            # День недели и время в пост не идут
             part = weekday_re.sub("", part)
             part = time_re.sub("", part)
             m = tail_re.search(part)
@@ -334,7 +405,6 @@ def h2h_info(match_url, our_team):
                           "body": body[:120]})
             pending, pending_age = "", 0
             continue
-        # Дата протухает, если матч не нашёлся за 6 строк
         pending_age += 1
         if pending and pending_age > 6:
             pending = ""
@@ -344,7 +414,6 @@ def h2h_info(match_url, our_team):
     for r in found:
         year = years.get(r["mid"]) if r["mid"] else None
         if year is None and r["mid"]:
-            # Год — со страницы самого матча, один запрос на матч
             page = fetch_md("https://ollf.ru/match/" + r["mid"])
             if not stub(page):
                 year = h2h_year_of(page)
@@ -354,8 +423,6 @@ def h2h_info(match_url, our_team):
                 print("Личные встречи: год матча", r["mid"],
                       "со страницы не найден — эвристика по месяцу")
         if year is None and r["date"]:
-            # Запасной путь: месяц уже прошёл в этом году — этот год,
-            # иначе предыдущий (может ошибаться на давних сезонах)
             mc = re.match(r"\d{1,2}\s+([а-яё]+)\.", r["date"])
             mnum = mon_num.get(mc.group(1), today.month) if mc \
                 else today.month
@@ -386,19 +453,12 @@ def h2h_info(match_url, our_team):
 
 
 def protocol_numbers(match_url, names, team_id=None):
-    """Номера игроков из протокола матча '?active=protocol'. Протокол —
-    не таблица, а список <li class="protocol__item">: номер в спане
-    'protocol__number-text', имя — в следующей ссылке
-    'protocol__link'. Берём ПОЛНЫЙ HTML, разбираем только блок своей
-    команды (фильтр по team_id), имена сверяем с нужным списком.
-    Черновой парсер: формат подтверждаем ручным прогоном test_log."""
     if not match_url or not names:
         return {}
     html = fetch_html(match_url + "?active=protocol")
     if not html:
         return {}
     res = {}
-    # Блоки 'protocol__unit' — по одному на команду в матче
     units = re.split(r'class="protocol__unit"', html)
     for unit in units[1:]:
         if team_id and ("team_id=" + str(team_id)) not in unit:
@@ -424,12 +484,6 @@ def protocol_numbers(match_url, names, team_id=None):
 
 
 def parse_players(team_id):
-    """Ростовка со страницы заявки (полный HTML — маркдаун теряет
-    числовые колонки). Формат строки подтверждён прогоном:
-    # | Амплуа | Имя Фамилия | дата рождения | И Г П ЖК КК
-    (прочерк = нет данных). Дата рождения после имени отсекает
-    строки сайдбара — у них её нет. Колонка '#' в заявке ОЛЛФ пустая,
-    номера добираются из протоколов и ручной базы."""
     if not team_id:
         return []
     app_url = ("https://ollf.ru/tournament/" + TOURN_ID
@@ -479,13 +533,8 @@ def parse_players(team_id):
 
 
 def key_players_block(team_id, cal_rows):
-    """Блок «Ключевые игроки соперника»: топ-3 по гол+пас, каждый
-    игрок отдельной строкой: '1. Имя Фамилия (№N) — X очков
-    (голов — G, передач — A)'. Номера: 1) ручная база
-    player_numbers.json, 2) протоколы последних матчей соперника —
-    свежие первыми, максимум 3 загрузки; найденное сохраняется
-    в базу для будущих прогонов. Игрок без номера идёт без
-    приставки, блок всё равно публикуется."""
+    """Топ-3 по гол+пас. Номера: ручная база, затем протоколы
+    последних матчей (максимум 3 загрузки), найденное сохраняется."""
     players = [p for p in parse_players(team_id)
                if (p["g"] or p["a"]) and p["games"]]
     if not players:
@@ -537,10 +586,6 @@ def key_players_block(team_id, cal_rows):
 
 
 def status_block(opp_row, our_row, form_rows):
-    """Блок «Статус соперника»: место и очки одной строкой, форма
-    значками, средний счёт — забитые и пропущенные отдельными
-    строками в столбик. Умышленно не похож на турнирный блок
-    воскресного анонса."""
     if not opp_row or not our_row:
         return ""
     opp_gf = opp_row["gf"] / max(1, opp_row["games"])
@@ -566,29 +611,42 @@ def status_block(opp_row, our_row, form_rows):
 
 
 def build_post(match_url, cal_md=""):
-    """Пост «Соперник недели». Блоки, которые не распознались,
-    просто опускаются — пост всегда уходит. Блоки склеиваются
-    с гарантированным отбиванием пустой строкой."""
+    """Команды разбираем локальным parse_teams_local (по team_id)."""
     md = fetch_md(match_url, must_contain="teams/application")
     if not md:
         print("Пост соперника: страница матча не скачалась")
         return None
-    t1, t2 = bot.parse_teams(md)
+    t1, t2 = parse_teams_local(md)
+    if not t1 or not t2:
+        t1, t2 = bot.parse_teams(md)
+    if not (bot.OUR_KEY in (t1 or "").upper()
+            or bot.OUR_KEY in (t2 or "").upper()):
+        print("Пост соперника: команды не распознаны:", t1, t2)
+        return None
     our_team = t1 if bot.OUR_KEY in t1.upper() else t2
     opp_team = t2 if our_team == t1 else t1
     bot.OUR_IS_HOME = bot.OUR_KEY in t1.upper()
-    ids = bot.parse_team_ids(md)
+    ids = parse_team_ids_local(md)
     opp_id = ids.get(opp_team)
+    if opp_id is None:
+        try:
+            opp_id = bot.parse_team_ids(md).get(opp_team)
+        except Exception:
+            pass
+    print("Соперник:", opp_team, "| team_id:", opp_id)
     cal_rows = team_results(cal_md, opp_team,
                             datetime.now(bot.MSK).date()) \
         if cal_md else []
     blocks = ["🎯 <b>СОПЕРНИК НЕДЕЛИ — «" + bot.esc(opp_team)
               + "»</b>"]
-    # Статус соперника: standings + форма + средние.
-    # Таблица идёт через локальный кэш (24 ч) — экономия кредитов
     try:
         tmd = tables_text_cached()
-        stand = bot.parse_standings(tmd, t1, t2) if tmd else {}
+        stand = parse_standings_local(tmd, t1, t2) if tmd else {}
+        if not stand and tmd:
+            try:
+                stand = bot.parse_standings(tmd, t1, t2)
+            except Exception:
+                stand = {}
         if opp_team in stand and our_team in stand:
             o = dict(stand[opp_team])
             o["name"] = opp_team
@@ -598,7 +656,6 @@ def build_post(match_url, cal_md=""):
     except Exception:
         print("Пост соперника: статус не собран (продолжаем):")
         print(traceback.format_exc())
-    # Последние матчи соперника
     try:
         if cal_rows:
             blocks.append("📈 <b>ПОСЛЕДНИЕ МАТЧИ СОПЕРНИКА</b>\n\n"
@@ -611,9 +668,6 @@ def build_post(match_url, cal_md=""):
                               for r in cal_rows))
     except Exception:
         print("Пост соперника: последние матчи не собраны (продолжаем)")
-    # Личные встречи: ВСЕ строки истории без ограничения количества;
-    # нет истории — «Дебют», история есть, но не докачалась или не
-    # распозналась — блок опускается (не выдаём «Дебют» за сайт)
     try:
         h2h = h2h_info(match_url, our_team)
         if h2h is None:
@@ -625,7 +679,6 @@ def build_post(match_url, cal_md=""):
                                       for row in h2h["rows"]))
     except Exception:
         print("Пост соперника: история не собрана (продолжаем)")
-    # Ключевые игроки соперника: номера из базы и протоколов
     try:
         kb = key_players_block(opp_id, cal_rows)
         if kb:
@@ -639,6 +692,7 @@ def build_post(match_url, cal_md=""):
 
 def main():
     print("ВЕРСИЯ:", VERSION, "| режим:", MODE)
+    print("BOT:", getattr(bot, "VERSION", "неизвестна"))
     now = datetime.now(bot.MSK)
     if MODE == "prod" and now.weekday() != 4:
         print("Не пятница — страховка, выходим")
@@ -652,8 +706,6 @@ def main():
     if not match_url:
         print("Наш матч не найден — выходим")
         return
-    # Проверка на конкретном матче: OPP_TEST_MATCH=<url> python ...
-    # (только для test_log — prod всегда идёт по расписанию календаря)
     test_match = os.environ.get("OPP_TEST_MATCH", "").strip()
     if test_match:
         if MODE != "test_log":
@@ -663,8 +715,6 @@ def main():
             mdate = mtime = None
             print("ТЕСТ: матч подменён вручную:", match_url)
     st = load_own()
-    # Флаг дубля работает только в prod: тестовые прогоны должны
-    # свободно повторяться без зачистки состояния
     if MODE == "prod" and st.get("opponent_post_match") == match_url:
         print("Пост для этого матча уже отправлен — выходим")
         return
