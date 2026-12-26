@@ -21,7 +21,19 @@ markdown, и конвертер html_to_md выдают ссылки в виде
 
 v1.4 (27.12.2026): разбор заявки Firecrawl — разорванные ссылки
 склеиваются, пометки (К)/ВР вычищаются, строка игрока собирается
-из имени, даты и чисел, которые Firecrawl кладёт на разные строки."""
+из имени, даты и чисел, которые Firecrawl кладёт на разные строки.
+
+v1.5 (27.12.2026): три правки по итогам реплея 5905532.
+1) Ссылки-картинки вычищаются ДО свёртки ссылок — иначе слово
+   «Фото» из '![Фото игрока](…)' попадало в имя игрока
+   ('Фото Адель' вместо 'Антонов Антон').
+2) Регэксп разорванных ссылок учитывает мусор перед '[](url)'
+   (ячейка таблицы, '|' и пробелы).
+3) Сборка строки игрока переписана: имя жадно доклеивает пометки
+   ('(К)', 'ВР'), дату рождения и строку чисел — раньше строка
+   '(К)' между именем и датой разрывала запись.
+4) Милстоун паса в шаблоне 'РАЗДАЮТ МЯЧИ!' выводится с заглавной
+   буквы после точки: 'Ассистентский дубль оформляет …'."""
 
 import re
 import random
@@ -237,10 +249,11 @@ AGE_RE = re.compile(r",\s*\d+\s*год\S*")
 NUMROW = re.compile(
     r"^(?:[-*]?\s*)?(?:\d{1,3}\s+){4,}\d{1,3}\s*$")
 
-# v1.4: ссылка, разорванная Firecrawl по строкам:
-# '[Имя\n[](url)' -> '[Имя](url)'
+# v1.5: ссылка, разорванная Firecrawl по строкам; перед '[](url)'
+# может стоять мусор (остаток ячейки таблицы, '|', пробелы):
+# '[Имя\n[](url)' и '[Имя\n(К) | [](url)' -> '[Имя (К)](url)'
 BROKEN_LINK = re.compile(
-    r"\[([^\[\]!][^\[\]]*)\n\s*\[\]\(([^)]+)\)")
+    r"\[([^\[\]!][^\[\]]*)\n\s*[^\[\(\n]*\[\]\(([^)]+)\)")
 
 
 def _fix_broken_links(md):
@@ -271,6 +284,11 @@ def _merge_broken_links(md):
     return "\n".join(out)
 
 
+# Ссылка-картинка в маркдауне: '![текст](url)' — вычищается ДО свёртки
+IMG_MD_CLEAN = re.compile(
+    "!" + LB + "[^" + RB + "]*" + RB + LP + "[^" + RP + "]*" + RP)
+
+
 def _clean_marks(raw):
     """Пометки игрока, мешающие распознаванию имени: '(К)', 'ВР',
     'Капитан', маркер списка."""
@@ -284,34 +302,37 @@ def _clean_marks(raw):
 
 
 def _join_player_lines(lines):
-    """Сборка строки игрока из частей, разнесённых Firecrawl:
-    строка-имя доклеивается со строкой даты рождения, затем со
-    строкой чисел. Склейка каскадная: имя+дата -> +числа."""
+    """Сборка строки игрока из частей, разнесённых Firecrawl (v1.5):
+    чистое имя 'Фамилия Имя' жадно доклеивает следующие строки, пока
+    те являются пометкой ('(К)', 'ВР' — после чистки пустые), датой
+    рождения или строкой чисел. Лимит пропуска пустых строк — 5,
+    чтобы мусор из соседней записи не прилип. Строка, где имя и дата
+    уже вместе (формат Jina), остаётся как есть и разбирается напрямую."""
     out = []
     i = 0
     n = len(lines)
     while i < n:
-        cur = lines[i]
-        nxt = lines[i + 1].strip() if i + 1 < n else ""
-        cn = cur.strip()
-        # Шаг 1: чистое имя (два слова) + строка с датой или числами
-        m = re.match(r"^([А-ЯЁ][а-яё\-]+)\s+([А-ЯЁ][а-яё\-]+)$", cn)
-        if m and nxt and (DATE_RE.search(nxt) or NUMROW.fullmatch(nxt)):
-            cur = _clean_marks(cn + " " + nxt)
-            nxt = lines[i + 2].strip() if i + 2 < n else ""
-            # Шаг 2: имя+дата + строка чисел
-            if nxt and NUMROW.fullmatch(nxt):
-                cur = cur + " " + nxt
-                i += 3
-            else:
-                i += 2
-            out.append(cur)
-            continue
-        # Шаг 2 без шага 1: имя и дата уже в строке, числа — в следующей
-        if DATE_RE.search(cn) and nxt and NUMROW.fullmatch(nxt) \
-                and len([w for w in cn.split() if NAMEW.fullmatch(w)]) >= 2:
-            out.append(_clean_marks(cn + " " + nxt))
-            i += 2
+        cur = _clean_marks(lines[i]).strip()
+        m = re.match(r"^([А-ЯЁ][а-яё\-]+)\s+([А-ЯЁ][а-яё\-]+)$", cur)
+        if m:
+            parts = [cur]
+            j = i + 1
+            extra = 0
+            while j < n and extra < 5:
+                nxt = _clean_marks(lines[j]).strip()
+                if not nxt:
+                    # пустая строка или строка из одних пометок
+                    j += 1
+                    extra += 1
+                    continue
+                if DATE_RE.search(nxt) or NUMROW.fullmatch(nxt):
+                    parts.append(nxt)
+                    j += 1
+                    extra += 1
+                    continue
+                break
+            out.append(" ".join(parts))
+            i = j
             continue
         out.append(cur)
         i += 1
@@ -320,7 +341,10 @@ def _join_player_lines(lines):
 
 def _flatten_md(s):
     """Маркдаун в плоский текст: ссылки -> текст, таблицные | -> пробелы.
-    Цикл вместо регэкспа — без квадратных скобок в исходнике."""
+    Цикл вместо регэкспа — без квадратных скобок в исходнике.
+    v1.5: сначала вычищаются ссылки-картинки — иначе слово «Фото» из
+    '![Фото игрока](…)' попадало в имя игрока ('Фото Адель')."""
+    s = IMG_MD_CLEAN.sub(" ", s)
     s = s.replace("|", " ")
     while True:
         a = s.find(LB)
@@ -613,8 +637,10 @@ MILESTONE_G_TEMPLATES = [
     "{score}{stats}\n\n{closer}"]
 
 MILESTONE_A_TEMPLATES = [
+    # v1.5: {assist_ms_cap} — та же фраза с заглавной буквы,
+    # чтобы после точки предложение не начиналось со строчной
     "🧠 <b>РАЗДАЮТ МЯЧИ!</b>\n\n⏱ {minute}' минута\n\nГол забивает "
-    "{scorer}. {assist_ms} оформляет <b>{assister}</b>!\n\n{score}"
+    "{scorer}. {assist_ms_cap} оформляет <b>{assister}</b>!\n\n{score}"
     "{stats}\n\n{closer}",
     "🎯 <b>ГОЛЕВОЙ ПАС В ДЕЛЕ!</b>\n\n⏱ {minute}' минута\n\nГол: "
     "{scorer}. Ассистент: <b>{assister}</b> — {assist_ms}!\n\n{score}"
@@ -805,6 +831,8 @@ def build_goal_post(state, scored, scorer, assister, minute, our, opp,
                               minute=minute, score=score,
                               stats=stats_block, closer=closer)
         if assist_ms:
+            assist_text = MILESTONE_ASSIST_LOWER.get(
+                assist_ms, str(assist_ms) + " передач")
             closer = pick_closer(state,
                                  "milestone_a" + str(min(assist_ms, 5)))
             tpl = pick_tpl(state, MILESTONE_A_TEMPLATES)
@@ -812,9 +840,10 @@ def build_goal_post(state, scored, scorer, assister, minute, our, opp,
                               assister=esc(assister),
                               minute=minute, score=score,
                               stats=stats_block,
-                              assist_ms=MILESTONE_ASSIST_LOWER.get(
-                                  assist_ms,
-                                  str(assist_ms) + " передач"),
+                              assist_ms=assist_text,
+                              # v1.5: с заглавной буквы — предложение
+                              # после точки не начинается со строчной
+                              assist_ms_cap=assist_text.capitalize(),
                               closer=closer)
         if assister:
             tpl = pick_tpl(state, SCORED_ASSIST_TEMPLATES)
