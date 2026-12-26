@@ -454,7 +454,7 @@ def firecrawl_scrape(url, fmt, timeout=60):
     headers = {"Authorization": "Bearer " + FIRECRAWL_API_KEY,
                "Content-Type": "application/json"}
     payload = {"url": url, "formats": [fmt], "onlyMainContent": False,
-               "waitFor": 3000, "timeout": timeout * 1000}
+               "waitFor": 10000, "timeout": timeout * 1000}
     for attempt in range(3):
         r = None
         content = ""
@@ -496,23 +496,19 @@ def firecrawl_scrape(url, fmt, timeout=60):
 
         if content:
             if len(content) < 500:
-                # Печатаем содержимое: короткий ответ Firecrawl — это
-                # либо его собственное сообщение об ошибке, либо что-то
-                # ещё, что надо видеть в логе. Трату засчитываем —
-                # ответ не бесплатный
+                # Малый ответ — печать содержимого для диагноза.
+                # Повторы отменены: челлендж WAF одинаков на каждой
+                # попытке, кредиты жечь бессмысленно. Шанс один —
+                # с длинным waitFor; не прошёл — ступень отступает
                 print("firecrawl: контент мал (", len(content),
                       "симв.) — содержимое:",
                       content[:300].replace("\n", " "))
-                # Одна повторная попытка через 15 секунд: анти-бот ОЛЛФ
-                # волнообразный, иногда второй заход проходит
-                time.sleep(15)
-                continue
+                return ""
             return content
-        # 429 — повторяем внешнюю попытку; прочие ошибки — нет
-        if r is None or r.status_code == 429:
-            continue
-        return ""
-    print("firecrawl: исчерпаны попытки после 429 —", url)
+        # Сюда попадаем только после 429 (прочие ошибки выходят
+        # раньше по return) — повторяем внешнюю попытку
+        continue
+    print("firecrawl: не удалось получить контент —", url)
     return ""
 
 
