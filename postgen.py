@@ -17,7 +17,11 @@
 Формат входного текста — маркдаун: и Jina, и Firecrawl в режиме
 markdown, и конвертер html_to_md выдают ссылки в виде [текст](url),
 на этом виде настроен разбор. Firecrawl-таблицы (ячейки в одной
-строке через |) обрабатываются тем же путём: | -> пробелы."""
+строке через |) обрабатываются тем же путём: | -> пробелы.
+
+v1.4 (27.12.2026): разбор заявки Firecrawl — разорванные ссылки
+склеиваются, пометки (К)/ВР вычищаются, строка игрока собирается
+из имени, даты и чисел, которые Firecrawl кладёт на разные строки."""
 
 import re
 import random
@@ -223,6 +227,97 @@ RB = chr(93)
 LP = chr(40)
 RP = chr(41)
 
+NUMCLS = LP + LB + r"\d\-\u2013\u2014" + RB + RP
+NUMTOK = re.compile(NUMCLS)
+NAMEW = re.compile(LP + LB + "А-ЯЁ" + RB + LB + "а-яё" + RB + "+" + RP)
+DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
+AGE_RE = re.compile(r",\s*\d+\s*год\S*")
+
+# Строка из одних чисел: '6 0 1 0 0' или '- 6 0 1 0 0'
+NUMROW = re.compile(
+    r"^(?:[-*]?\s*)?(?:\d{1,3}\s+){4,}\d{1,3}\s*$")
+
+# v1.4: ссылка, разорванная Firecrawl по строкам:
+# '[Имя\n[](url)' -> '[Имя](url)'
+BROKEN_LINK = re.compile(
+    r"\[([^\[\]!][^\[\]]*)\n\s*\[\]\(([^)]+)\)")
+
+
+def _fix_broken_links(md):
+    """Склейка ссылок, разорванных Firecrawl по строкам."""
+    if not md:
+        return md
+    return BROKEN_LINK.sub(
+        lambda m: "[" + m.group(1).strip() + "](" + m.group(2) + ")", md)
+
+
+def _merge_broken_links(md):
+    """Склейка строк внутри незакрытой ссылки: буфер копит строки,
+    пока счёт '[' больше счёта ']'. Запись игрока Firecrawl разорвана
+    на несколько строк ('- [![Фото](img)' + 'Имя' + '(К)](url)')."""
+    if not md:
+        return md
+    out = []
+    buf = ""
+    for ln in md.splitlines():
+        s = (buf + "\n" + ln) if buf else ln
+        if s.count("[") > s.count("]"):
+            buf = s
+            continue
+        out.append(s)
+        buf = ""
+    if buf:
+        out.append(buf)
+    return "\n".join(out)
+
+
+def _clean_marks(raw):
+    """Пометки игрока, мешающие распознаванию имени: '(К)', 'ВР',
+    'Капитан', маркер списка."""
+    raw = re.sub(r"\(\s*К\s*\)", " ", raw)
+    raw = re.sub(r"\bВР\b", " ", raw)
+    raw = raw.replace("Капитан", " ")
+    raw = raw.replace("*", " ")
+    raw = re.sub(r"^\s*[-*]\s*", " ", raw)
+    raw = re.sub(r"\s+", " ", raw)
+    return raw
+
+
+def _join_player_lines(lines):
+    """Сборка строки игрока из частей, разнесённых Firecrawl:
+    строка-имя доклеивается со строкой даты рождения, затем со
+    строкой чисел. Склейка каскадная: имя+дата -> +числа."""
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        cur = lines[i]
+        nxt = lines[i + 1].strip() if i + 1 < n else ""
+        cn = cur.strip()
+        # Шаг 1: чистое имя (два слова) + строка с датой или числами
+        m = re.match(r"^([А-ЯЁ][а-яё\-]+)\s+([А-ЯЁ][а-яё\-]+)$", cn)
+        if m and nxt and (DATE_RE.search(nxt) or NUMROW.fullmatch(nxt)):
+            cur = _clean_marks(cn + " " + nxt)
+            nxt = lines[i + 2].strip() if i + 2 < n else ""
+            # Шаг 2: имя+дата + строка чисел
+            if nxt and NUMROW.fullmatch(nxt):
+                cur = cur + " " + nxt
+                i += 3
+            else:
+                i += 2
+            out.append(cur)
+            continue
+        # Шаг 2 без шага 1: имя и дата уже в строке, числа — в следующей
+        if DATE_RE.search(cn) and nxt and NUMROW.fullmatch(nxt) \
+                and len([w for w in cn.split() if NAMEW.fullmatch(w)]) >= 2:
+            out.append(_clean_marks(cn + " " + nxt))
+            i += 2
+            continue
+        out.append(cur)
+        i += 1
+    return out
+
+
 def _flatten_md(s):
     """Маркдаун в плоский текст: ссылки -> текст, таблицные | -> пробелы.
     Цикл вместо регэкспа — без квадратных скобок в исходнике."""
@@ -242,37 +337,33 @@ def _flatten_md(s):
         s = s[:start] + s[a + 1:b] + s[d + 1:]
     return s
 
+
 def _num(s):
     s = (s or "").strip()
     return int(s) if s.isdigit() else 0
 
-# Классы для регэкспов (собираются без скобок в исходнике)
-NUMCLS = LP + LB + r"\d\-\u2013\u2014" + RB + RP
-NUMTOK = re.compile(NUMCLS)
-NAMEW = re.compile(LP + LB + "А-ЯЁ" + RB + LB + "а-яё" + RB + "+" + RP)
-DATE_RE = re.compile(r"\d{2}\.\d{2}\.\d{4}")
-AGE_RE = re.compile(r",\s*\d+\s*год\S*")
 
 def parse_squad_stats(text):
     """Разбор заявки ПО СТРОКАМ: имя + дата рождения + 5 последних
     числовых ячеек (игры, голы, передачи, ЖК, КК). Строка без полного
     набора чисел просто пропускается — не смешивается с соседними.
-    Работает и со списочным маркдауном Jina, и с табличным
-    маркдауном Firecrawl: | заменяются пробелами до разбора."""
-    flat = _flatten_md(text or "")
+    Работает и со списочным маркдауном Jina, и с табличным/
+    разорванным маркдауном Firecrawl: перед разбором ссылки
+    склеиваются, строки игрока собираются в одну, пометки (К)/ВР
+    вычищаются."""
+    md = _merge_broken_links(_fix_broken_links(text or ""))
+    flat = _flatten_md(md)
+    rows = _join_player_lines(flat.splitlines())
     players = {}
-    for raw in flat.splitlines():
-        if "*" in raw:
-            raw = raw.replace("*", " ")
+    for raw in rows:
+        raw = _clean_marks(raw)
         dm = DATE_RE.search(raw)
         if not dm:
             continue
-        words = raw[:dm.start()].split()
+        words = [w for w in raw[:dm.start()].split() if NAMEW.fullmatch(w)]
         if len(words) < 2:
             continue
         w1, w2 = words[-2], words[-1]
-        if not (NAMEW.fullmatch(w1) and NAMEW.fullmatch(w2)):
-            continue
         tail = AGE_RE.sub(" ", raw[dm.end():])
         toks = [t for t in tail.split() if NUMTOK.fullmatch(t)]
         if len(toks) < 5:
@@ -282,6 +373,7 @@ def parse_squad_stats(text):
             "assists": _num(toks[-3]), "yellow": _num(toks[-2]),
             "red": _num(toks[-1])}
     return players
+
 
 def sync_season_stats(state, fetch, force=False, match_url=""):
     """Синк кэша со страницы заявки: раз в день; force — после матча.
@@ -320,6 +412,7 @@ def sync_season_stats(state, fetch, force=False, match_url=""):
             lst.append(match_url)
     return state.get("season_stats", {})
 
+
 def find_player(season_stats, protocol_name):
     if not protocol_name:
         return None
@@ -329,6 +422,7 @@ def find_player(season_stats, protocol_name):
     matches = [n for n in season_stats if n.startswith(surname)]
     return matches[0] if len(matches) == 1 else None
 
+
 def season_count(state, player, kind, match_extra, match_url=""):
     base = find_player(state.get("season_stats", {}), player)
     if base is None:
@@ -337,6 +431,7 @@ def season_count(state, player, kind, match_extra, match_url=""):
     if match_url and match_url in state.get("stats_synced_match_urls", []):
         return n
     return n + match_extra
+
 
 def first_name(full_name):
     """Имя без фамилии: протокол даёт 'Фамилия Имя', берём последнее
@@ -604,6 +699,7 @@ def pick_tpl(state, pool):
     used.append(tpl)
     return tpl
 
+
 def pick_closer(state, key):
     """То же для клише, но память ведётся отдельно для каждой ситуации
     (ключ классификатора): качели, камбэк и карточки не вычёркивают
@@ -619,9 +715,11 @@ def pick_closer(state, key):
     used.append(c)
     return c
 
+
 def esc(s):
     return (s or "").replace("&", "&amp;").replace("<", "&lt;") \
         .replace(">", "&gt;")
+
 
 def plural(n, one, few, many):
     n = abs(n) % 100
@@ -731,6 +829,7 @@ def build_goal_post(state, scored, scorer, assister, minute, our, opp,
     tpl = pick_tpl(state, pool)
     return tpl.format(minute=minute, score=score, closer=closer)
 
+
 def build_card_post(state, ctype, ours, player, minute, yellow_before=0):
     player_b = "<b>" + esc(player) + "</b>"
     if ctype == "red" and ours and yellow_before >= 1:
@@ -752,6 +851,7 @@ def build_card_post(state, ctype, ours, player, minute, yellow_before=0):
         tpl = pick_tpl(state, CARD_TEMPLATES["yellow_opp"])
         closer = pick_closer(state, "card_yellow_opp")
     return tpl.format(player=player_b, minute=minute, closer=closer)
+
 
 def build_autogoal_post(state, ours, minute, our, opp):
     score = score_big(our, opp)
@@ -829,6 +929,40 @@ def run_demo():
                 counts[player]["yellow"] += 1
         print("=" * 60)
         print(post.replace("<b>", "").replace("</b>", ""))
+
+# Проверка разборщика заявки: Jina-формат и Firecrawl-формат.
+# Запускается отдельно: python -c "import postgen; postgen.test_parse()"
+def test_parse():
+    jina_text = (
+        "## Заявка FC ITPROVIDER\n"
+        "* Антонов Антон [Антонов Антон](https://ollf.ru/player/1) "
+        "01.05.2000, 26 лет 2 1 0 0 0\n"
+        "* Валеев Адель [Валеев Адель](https://ollf.ru/player/2) "
+        "07.07.1998, 28 лет 7 3 3 0 0\n"
+        "* Коротков Арсений ВР [Коротков Арсений](https://ollf.ru/player/3) "
+        "12.12.1999, 27 лет 8 0 0 0 0\n")
+    fc_text = (
+        "## Заявка FC ITPROVIDER\n"
+        "- [![Фото игрока](https://st.joinsport.io/player/1/photo/x_60x60.jpg)\n"
+        "Антонов Антон\n"
+        "(К)](https://ollf.ru/player/1)\n"
+        "- 01.05.2000, 26 лет\n"
+        "- 2 1 0 0 0\n"
+        "- [![Фото игрока](https://st.joinsport.io/player/2/photo/y_60x60.jpg)\n"
+        "Валеев Адель\n"
+        "](https://ollf.ru/player/2)\n"
+        "- 07.07.1998, 28 лет\n"
+        "- 7 3 3 0 0\n"
+        "- [![Фото игрока](https://st.joinsport.io/player/3/photo/z_60x60.jpg)\n"
+        "Коротков Арсений\n"
+        "ВР](https://ollf.ru/player/3)\n"
+        "- 12.12.1999, 27 лет\n"
+        "- 8 0 0 0 0\n")
+    rj = parse_squad_stats(jina_text)
+    rf = parse_squad_stats(fc_text)
+    print("Jina:", len(rj), "игроков ->", rj)
+    print("Firecrawl:", len(rf), "игроков ->", rf)
+
 
 if __name__ == "__main__":
     run_demo()
