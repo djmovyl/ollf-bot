@@ -486,7 +486,7 @@ def firecrawl_scrape(url, fmt, timeout=60):
                 print("firecrawl: ответ не разобран как JSON")
                 return ""
             if fmt == "markdown":
-                content = data.get("markdown") or ""
+                content = fc_md_clean(data.get("markdown") or "")
             else:
                 content = data.get("rawHtml") or data.get("html") or ""
             _FC_SPENDS["n"] += 1
@@ -511,6 +511,22 @@ def firecrawl_scrape(url, fmt, timeout=60):
     print("firecrawl: не удалось получить контент —", url)
     return ""
 
+FC_UNWRAP = re.compile(
+    r"\[!\[([^\]]*)\]\([^)]*\)([^]]*)\]\(([^)]+)\)")
+
+def fc_md_clean(s):
+    """Маркдаун Firecrawl -> вид, на который настроены парсеры
+    (формат Jina). Две операции:
+    1) вложенные ссылки-картинки [![alt](img)](href) -> [alt](href):
+       Firecrawl оборачивает логотипы команд в ссылку заявки, без
+       разворота PAT_TEAM и parse_team_ids не видят команды;
+    2) бэкслэш-эскейпы ('\\-', '\\|', '\\ '): Firecrawl экранирует
+       спецсимволы, и даты ('27\\.12\\.2026'), счёт ('\\- : -')
+       и таблицы переставали распознаваться."""
+    s = FC_UNWRAP.sub(lambda m: "[" + (m.group(1) + m.group(2)).strip()
+                      + "](" + m.group(3) + ")", s)
+    return re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
+                  r"\1", s)
 
 def mark_key_fail():
     """Ключ Jina вернул заглушку анти-бота — уходим в кулдаун:
