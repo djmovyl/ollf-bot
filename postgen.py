@@ -9,7 +9,15 @@
 Имена игроков во всех постах — только в именительном падеже: клише
 построены так, что склонять ничего не нужно. В сезонной справке
 фигурирует только имя (без фамилии) — фамилия уже прозвучала выше,
-в строке действия."""
+в строке действия.
+
+Сетевых вызовов в файле нет: страница заявки скачивается через
+функцию fetch, переданную из bot.py (bot.jina с полной цепочкой
+путей — воркер, прокси, direct, анонимный Jina, Firecrawl).
+Формат входного текста — маркдаун: и Jina, и Firecrawl в режиме
+markdown, и конвертер html_to_md выдают ссылки в виде [текст](url),
+на этом виде настроен разбор. Firecrawl-таблицы (ячейки в одной
+строке через |) обрабатываются тем же путём: | -> пробелы."""
 
 import re
 import random
@@ -248,7 +256,9 @@ AGE_RE = re.compile(r",\s*\d+\s*год\S*")
 def parse_squad_stats(text):
     """Разбор заявки ПО СТРОКАМ: имя + дата рождения + 5 последних
     числовых ячеек (игры, голы, передачи, ЖК, КК). Строка без полного
-    набора чисел просто пропускается — не смешивается с соседними."""
+    набора чисел просто пропускается — не смешивается с соседними.
+    Работает и со списочным маркдауном Jina, и с табличным
+    маркдауном Firecrawl: | заменяются пробелами до разбора."""
     flat = _flatten_md(text or "")
     players = {}
     for raw in flat.splitlines():
@@ -275,13 +285,22 @@ def parse_squad_stats(text):
 
 def sync_season_stats(state, fetch, force=False, match_url=""):
     """Синк кэша со страницы заявки: раз в день; force — после матча.
-    fetch — jina(url, must_contain=...). При сбое кэш не затираем."""
+    fetch — bot.jina(url, must_contain=...) с полной цепочкой путей
+    (анонимный Jina, Firecrawl как резерв). Заглушка анти-бота
+    (короткий текст) не затирает кэш и не помечает день как
+    синхронизированный — следующий прогон попробует снова.
+    При сбое кэш также не затираем."""
     today = date.today().isoformat()
     if not force and state.get("stats_synced_at") == today:
         return state.get("season_stats", {})
     try:
         text = fetch(TEAM_STATS_URL, must_contain="teams/application")
     except Exception:
+        return state.get("season_stats", {})
+    if not text or len(text) < 1000:
+        # Заглушка или пустой ответ: кэш сохраняем, день не помечаем
+        print("Заявка: страница не докачалась (",
+              len(text or ""), "симв.) — работаем со старым кэшем")
         return state.get("season_stats", {})
     fresh = parse_squad_stats(text or "")
     if fresh:
@@ -292,6 +311,9 @@ def sync_season_stats(state, fetch, force=False, match_url=""):
             d = fresh[n]
             print("  ", n, "->", d["games"], d["goals"], d["assists"],
                   d["yellow"], d["red"])
+    else:
+        print("Заявка: страница скачана (", len(text),
+              "симв.), но игроки не распознаны — кэш сохранён")
     if force and match_url:
         lst = state.setdefault("stats_synced_match_urls", [])
         if match_url not in lst:
