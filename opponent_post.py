@@ -8,13 +8,15 @@ bot.py не изменяется: загрузчики, парсеры и send()
 player_numbers.json (база игровых номеров), h2h_years.json (годы
 матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
+v1.34: окно поиска дат в team_results расширено (200 строк вверх,
+30 вниз — заголовки туров разнесены сильнее, терялся пятый матч);
+пропущенный из-за отсутствия даты матч печатается в лог с номером
+и счётом для адресного разбора.
 v1.33: строка даты/времени/площадки убрана из поста (вместе с
 match_page_info и словарями месяцев — дата нужна только в main для
 защиты «матч в прошлом»). Формулировка ключевых игроков:
 '(голы — ..., пасы — ...)'. _clean_name срезает хвостовой дубль
-('Волна Казань Волна' -> 'Волна Казань'). Окно поиска дат в
-team_results расширено (120 строк вверх, 25 вниз — пятый матч
-и полная форма из 5 значков).
+('Волна Казань Волна' -> 'Волна Казань').
 v1.32: match_page_info искал дату в первых 6000 символах; вывод
 отображаемого имени соперника без хвоста ' Казань'.
 v1.31: match_page_info собирал ВСЕ даты шапки, ключ месяца через
@@ -41,7 +43,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.33 (26.12.2026)"
+VERSION = "opponent-1.34 (27.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -518,7 +520,7 @@ def team_results(cal_md, name, today, limit=5):
     """Прошедшие матчи команды из календаря Firecrawl: пары команд
     ищутся в окне вокруг ссылки матча — последняя пара ДО счёта
     (хозяин), первая ПОСЛЕ (гость). Дедуп по id матча. Окно поиска
-    даты: 120 строк вверх, 25 вниз (заголовки туров разнесены)."""
+    даты: 200 строк вверх, 30 вниз (заголовки туров разнесены)."""
     out = []
     seen = set()
     tk = (today.year, today.month, today.day)
@@ -557,17 +559,21 @@ def team_results(cal_md, name, today, limit=5):
                 a, b = int(sm.group(1)), int(sm.group(2))
                 mine, his = (a, b) if is_home else (b, a)
                 date = None
-                for j in range(i, max(-1, i - 120), -1):
+                for j in range(i, max(-1, i - 200), -1):
                     date = bot.line_date(lines[j].strip(), today)
                     if date:
                         break
                 if not date:
                     for j in range(i + 1,
-                                   min(len(lines), i + 25)):
+                                   min(len(lines), i + 30)):
                         date = bot.line_date(lines[j].strip(),
                                              today)
                         if date:
                             break
+                if not date:
+                    print("Матч", mid, "(", cand, sm.group(0),
+                          "): дата не найдена в окне 200/30 строк "
+                          "— пропущен")
                 if not date or date >= tk:
                     break
                 seen.add(mid)
