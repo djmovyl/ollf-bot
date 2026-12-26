@@ -8,13 +8,16 @@ bot.py не изменяется: загрузчики, парсеры и send()
 player_numbers.json (база игровых номеров), h2h_years.json (годы
 матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
+v1.29: окно времени/площадки в календаре расширено (20 строк вверх,
+5 вниз — время '- 13:50' стоит на 13 строк выше строки матча),
+дата тура ищется и вниз до 15 строк (Firecrawl может размещать
+метаданные после матчей), площадки вида '- Не задано' отбрасываются,
+отладочный срез в main печатается в обе стороны (30 вверх, 20 вниз).
 v1.28: standings разбираются блоками формата Firecrawl
 ('- <место> [Лого команды <Имя>](team_id=...) И В Н П МЗ - МП О') —
 формат подтверждён дампом tables_cache.json. Поиск нашего матча в
-календаре — локальная версия: дата до 40 строк вверх, время и
-площадка в окне +/-12 строк (площадка — короткая строка без цифр
-и скобок, не город/день недели/месяц/имя из строки матча). В
-«Личных встречах» пустые строки не старят дату (порог 12).
+календаре — локальная версия. В «Личных встречах» пустые строки
+не старят дату (порог 12).
 v1.27: экранирование Firecrawl снимается циклом до стабильности
 (двойные бэкслэши '\\[' -> '[' за два прохода), затем разворачиваются
 вложенные ссылки-картинки, включая ломаную форму без открывающей
@@ -33,7 +36,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.28 (26.12.2026)"
+VERSION = "opponent-1.29 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -365,9 +368,10 @@ def h2h_year_of(md):
 
 def find_our_match_local(cal_md, today):
     """Локальный поиск нашего матча в календаре: дата до 40 строк
-    вверх, время и площадка в окне +/-12 строк. Площадка — короткая
-    строка без цифр/скобок, не город/день недели/месяц/имя из строки
-    матча. Ничего не нашлось — фолбэк bot.find_our_match."""
+    вверх и до 15 строк вниз, время и площадка в окне 20 строк вверх
+    и 5 вниз. Площадка — короткая строка без цифр/скобок, не город,
+    не день недели, не месяц, не имя из строки матча, не «- Не
+    задано». Ничего не нашлось — фолбэк bot.find_our_match."""
     cands = []
     lines = cal_md.splitlines()
     weekdays = getattr(bot, "WEEKDAYS_RU", ())
@@ -379,7 +383,7 @@ def find_our_match_local(cal_md, today):
         m = re.search(r"match/(\d+)", s)
         if not m:
             continue
-        win = [x.strip() for x in lines[max(0, i - 12): i + 3]
+        win = [x.strip() for x in lines[max(0, i - 20): i + 5]
                if x.strip()]
         ctx = " | ".join(win)
         tm = re.search(r"\b(\d{1,2}):(\d{2})\b", ctx)
@@ -390,6 +394,14 @@ def find_our_match_local(cal_md, today):
             if date:
                 date_src = lines[j].strip()[:100]
                 break
+        if date is None:
+            # Дата тура может стоять ПОСЛЕ матчей (Firecrawl-порядок):
+            # ищем до 15 строк вниз
+            for j in range(i + 1, min(len(lines), i + 16)):
+                date = bot.line_date(lines[j].strip(), today)
+                if date:
+                    date_src = lines[j].strip()[:100] + " (ниже)"
+                    break
         # Площадка: короткая строка без цифр/скобок, не город, не
         # день недели, не месяц, не имя команды из строки матча
         s_words = set(re.findall(r"[а-яёa-z0-9.]{3,}", s.lower()))
@@ -402,6 +414,8 @@ def find_our_match_local(cal_md, today):
             if len(x.split()) > 3:
                 continue
             low = x.lower()
+            if low.startswith("-") or "не задано" in low:
+                continue
             if low in bot.CITY_WORDS or low in weekdays \
                     or low in months:
                 continue
@@ -894,12 +908,12 @@ def main():
     if mdate is None:
         mid_m = re.search(r"match/(\d+)", match_url)
         if mid_m:
-            print("---- СТРОКИ КАЛЕНДАРЯ ВЫШЕ ВЫБРАННОГО МАТЧА "
+            print("---- СТРОКИ КАЛЕНДАРЯ ВОКРУГ ВЫБРАННОГО МАТЧА "
                   "(для отладки дат) ----")
             lines = cal.splitlines()
             for i, ln in enumerate(lines):
                 if mid_m.group(1) in ln:
-                    for x in lines[max(0, i - 30): i + 2]:
+                    for x in lines[max(0, i - 30): i + 22]:
                         print("|", x.strip()[:160])
                     break
     test_match = os.environ.get("OPP_TEST_MATCH", "").strip()
