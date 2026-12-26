@@ -493,11 +493,20 @@ def firecrawl_scrape(url, fmt, timeout=60):
             print("firecrawl:", api, url, fmt, "-> 200", len(content),
                   "| трат за прогон:", _FC_SPENDS["n"])
             break
+
         if content:
             if len(content) < 500:
-                print("firecrawl: контент подозрительно мал — похоже "
-                      "на заглушку анти-бота")
-                return ""
+                # Печатаем содержимое: короткий ответ Firecrawl — это
+                # либо его собственное сообщение об ошибке, либо что-то
+                # ещё, что надо видеть в логе. Трату засчитываем —
+                # ответ не бесплатный
+                print("firecrawl: контент мал (", len(content),
+                      "симв.) — содержимое:",
+                      content[:300].replace("\n", " "))
+                # Одна повторная попытка через 15 секунд: анти-бот ОЛЛФ
+                # волнообразный, иногда второй заход проходит
+                time.sleep(15)
+                continue
             return content
         # 429 — повторяем внешнюю попытку; прочие ошибки — нет
         if r is None or r.status_code == 429:
