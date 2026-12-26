@@ -2,6 +2,10 @@ name: FC ITPROVIDER Opponent Post
 
 on:
   schedule:
+    # РАЗОВЫЙ запуск: воскресенье 27.12.2026 05:00 UTC = 08:00 МСК.
+    # ЭТУ СТРОКУ УДАЛИТЬ ПОСЛЕ СРАБОТАВШЕГО ЗАПУСКА — иначе cron
+    # повторится 27 декабря следующего года.
+    - cron: "0 5 27 12 *"
     # Пятница 16:00 UTC = 19:00 МСК — пост «Соперник недели»
     - cron: "0 16 * * 5"
   workflow_dispatch:
@@ -49,6 +53,9 @@ jobs:
           # Ручной запуск — тихий test_log (пост только в лог),
           # плановый по cron — prod (рассылка в CHANNEL_2 + CHANNEL_3)
           OPP_MODE: ${{ github.event_name == 'workflow_dispatch' && 'test_log' || 'prod' }}
+          # Разовый воскресный запуск (27.12) идёт в prod несмотря
+          # на страховку «не пятница»: OPP_FORCE снимает проверку
+          OPP_FORCE: ${{ github.event_name == 'schedule' && github.event.schedule == '0 5 27 12 *' && '1' || '' }}
           # URL матча вручную подставляется только при ручном запуске
           OPP_TEST_MATCH: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.test_match || '' }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -65,43 +72,6 @@ jobs:
           # текстом. Если захотите фото и здесь, добавьте
           # ANNOUNCE_PHOTO: ${{ secrets.ANNOUNCE_PHOTO }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
-
-      # ВРЕМЕННЫЙ ШАГ ДЛЯ ОТЛАДКИ ТАБЛИЦЫ: печатает в лог фрагменты
-      # tables_cache.json вокруг имён команд. Убрать, когда разбор
-      # standings будет подтверждён.
-      - name: Dump tables fragments
-        if: always()
-        run: |
-          python - <<'PY'
-          import json
-          try:
-              d = json.load(open("tables_cache.json"))
-          except Exception as e:
-              print("tables_cache.json не найден:", e)
-              raise SystemExit
-          md = d.get("md", "")
-          print("Размер md:", len(md))
-          for key in ("ITPROVIDER", "ALTA", "ДОМ.РФ"):
-              start = 0
-              while True:
-                  i = md.find(key, start)
-                  if i < 0:
-                      break
-                  print("===== ФРАГМЕНТ ВОКРУГ", key,
-                        "| позиция", i)
-                  print(md[max(0, i - 400): i + 400])
-                  start = i + 1
-          PY
-
-      # ВРЕМЕННЫЙ ШАГ: файл tables_cache.json артефактом — скачать на
-      # странице запуска (блок Artifacts), если фрагментов в логе
-      # мало. Убрать вместе с шагом выше после отладки таблицы.
-      - name: Upload tables cache
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: tables-cache
-          path: tables_cache.json
 
       - name: Save opponent state
         if: always()
