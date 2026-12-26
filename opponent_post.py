@@ -8,22 +8,22 @@ bot.py не изменяется: загрузчики, парсеры и send()
 player_numbers.json (база игровых номеров), h2h_years.json (годы
 матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
-v1.32: match_page_info ищет дату в первых 6000 символах страницы и
-печатает фрагмент начала маркдауна, если дат нет вовсе; окно поиска
-даты в team_results расширено (80 строк вверх, 20 вниз — пять
-последних матчей и полная форма); в пост выводится отображаемое имя
-соперника без хвоста ' Казань'; при отсутствии даты, но наличии
-времени/площадки строка выводится с эмодзи часов.
-v1.31: match_page_info собирает ВСЕ даты в шапке страницы матча и
-выбирает ближайшую будущую; ключ месяца читается через .get
-с запасным словарём. _clean_name схлопывает повторяющиеся
-последовательности в именах из разорванных ссылок.
-v1.30: соперник определяется по team_id из строки календаря. Дата и
-время матча берутся со страницы матча, в пост добавлена строка с
-датой/временем/площадкой. team_results: пары команд ищутся в окне
-вокруг ссылки матча, дедуп по id матча.
-v1.29: окно времени/площадки 20 вверх/5 вниз, дата ищется и вниз до
-15 строк, «- Не задано» отбрасывается.
+v1.33: строка даты/времени/площадки убрана из поста (вместе с
+match_page_info и словарями месяцев — дата нужна только в main для
+защиты «матч в прошлом»). Формулировка ключевых игроков:
+'(голы — ..., пасы — ...)'. _clean_name срезает хвостовой дубль
+('Волна Казань Волна' -> 'Волна Казань'). Окно поиска дат в
+team_results расширено (120 строк вверх, 25 вниз — пятый матч
+и полная форма из 5 значков).
+v1.32: match_page_info искал дату в первых 6000 символах; вывод
+отображаемого имени соперника без хвоста ' Казань'.
+v1.31: match_page_info собирал ВСЕ даты шапки, ключ месяца через
+.get; _clean_name схлопывает повторяющиеся последовательности.
+v1.30: соперник определяется по team_id из строки календаря.
+team_results: пары команд ищутся в окне вокруг ссылки матча,
+дедуп по id матча.
+v1.29: окно времени/площадки 20 вверх/5 вниз, дата ищется и вниз,
+«- Не задано» отбрасывается.
 v1.28: standings разбираются блоками формата Firecrawl. В «Личных
 встречах» пустые строки не старят дату (порог 12).
 v1.27: экранирование Firecrawl снимается циклом до стабильности,
@@ -41,7 +41,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.32 (26.12.2026)"
+VERSION = "opponent-1.33 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -52,11 +52,6 @@ FORM_BADGE = {"В": "✅", "Н": "➖", "П": "❌"}
 OUR_ALIASES = ("itprovider", "айти")
 LINK_RE = re.compile(r"!?\[([^\]]+)\]\([^)]*\)")
 OUR_TEAM_ID = getattr(bot, "OUR_TEAM_ID", 1381365)
-
-MONTH_GEN = {1: "января", 2: "февраля", 3: "марта", 4: "апреля",
-             5: "мая", 6: "июня", 7: "июля", 8: "августа",
-             9: "сентября", 10: "октября", 11: "ноября",
-             12: "декабря"}
 
 # --- Очистка маркдауна Firecrawl (идемпотентна) --------------------
 
@@ -90,7 +85,8 @@ def fc_md_clean(s):
 def _clean_name(nm):
     """Имя команды: бэкслэши/скобки в пробелы, схлопывание пробелов
     и повторяющихся последовательностей ('Банк ДОМ.РФ Банк ДОМ.РФ
-    Казань' -> 'Банк ДОМ.РФ Казань')."""
+    Казань' -> 'Банк ДОМ.РФ Казань'), затем срез хвостового дубля
+    ('Волна Казань Волна' -> 'Волна Казань')."""
     s = nm.replace("\\", " ")
     s = re.sub(r"[!\[\]\(\)]+", " ", s)
     s = re.sub(r"\s+", " ", s).strip()
@@ -99,6 +95,9 @@ def _clean_name(nm):
         if new == s:
             break
         s = new
+    w = s.split()
+    if len(w) > 2 and w[-1].lower() == w[0].lower():
+        s = " ".join(w[:-1])
     return s
 
 
@@ -404,59 +403,11 @@ def h2h_year_of(md):
     return None
 
 
-MONTH_NUM_FALLBACK = {"янв": 1, "фев": 2, "мар": 3, "апр": 4,
-                      "май": 5, "мая": 5, "июн": 6, "июл": 7,
-                      "авг": 8, "сен": 9, "сент": 9, "окт": 10,
-                      "ноя": 11, "нояб": 11, "дек": 12}
-
-
-def match_page_info(md, today):
-    """Дата и время со страницы матча ('27 декабря / 13:50').
-    Дат в тексте может быть несколько (виджеты прошлых матчей) —
-    выбираем ближайшую будущую, иначе первую. Год на странице не
-    указан — ближайший будущий. Если даты нет вовсе — печать
-    фрагмента для отладки."""
-    if not md:
-        return None, None
-    head = md[:6000]
-    tm = re.search(r"\b(\d{1,2}):(\d{2})\b", head)
-    time_t = (int(tm.group(1)), int(tm.group(2))) if tm else None
-    dm_re = re.compile(r"\b(\d{1,2})\s+([а-яё]+)\b", re.I)
-    dates = []
-    for dm in dm_re.finditer(head):
-        key = dm.group(2).lower().strip().rstrip(".,;: ")
-        mon = MONTH_GEN.get(key)
-        if mon is None:
-            mon = MONTH_NUM_FALLBACK.get(key[:4])
-        if mon is None:
-            continue
-        try:
-            day = int(dm.group(1))
-        except ValueError:
-            continue
-        if day > 31:
-            continue
-        if mon < today.month or (mon == today.month
-                                 and day < today.day):
-            year = today.year + 1
-        else:
-            year = today.year
-        dates.append((year, mon, day))
-    if not dates:
-        print("Дата матча: не найдена на странице (для отладки), "
-              "начало маркдауна:")
-        print(md[:600].replace("\n", " ¶ "))
-        return None, time_t
-    future = [d for d in dates
-              if d >= (today.year, today.month, today.day)]
-    return (min(future) if future else dates[0]), time_t
-
-
 def find_our_match_local(cal_md, today):
     """Поиск нашего матча в календаре: дата до 40 строк вверх и до
-    15 вниз, время и площадка в окне 20 вверх/5 вниз. Соперник —
-    по team_id из пар вокруг ссылки матча в окне строки. Возвращает
-    (url, date, time, venue, opp_name, opp_tid)."""
+    15 вниз, время и площадка в окне 20 вверх/5 вниз (в лог).
+    Соперник — по team_id из пар вокруг ссылки матча в окне строки.
+    Возвращает (url, date, time, venue, opp_name, opp_tid)."""
     cands = []
     lines = cal_md.splitlines()
     weekdays = getattr(bot, "WEEKDAYS_RU", ())
@@ -475,7 +426,6 @@ def find_our_match_local(cal_md, today):
             _teams_around_anchor(win, anchor, OUR_TEAM_ID)
         opp_name = opp_p[0] if opp_p else None
         opp_tid = opp_p[1] if opp_p else None
-        # время/площадка: окно 20 строк вверх, 5 вниз
         nb = [(j, lines[j].strip()) for j in range(lo, hi)
               if lines[j].strip()]
         ctx = " | ".join(x for _, x in nb)
@@ -568,7 +518,7 @@ def team_results(cal_md, name, today, limit=5):
     """Прошедшие матчи команды из календаря Firecrawl: пары команд
     ищутся в окне вокруг ссылки матча — последняя пара ДО счёта
     (хозяин), первая ПОСЛЕ (гость). Дедуп по id матча. Окно поиска
-    даты: 80 строк вверх, 20 вниз."""
+    даты: 120 строк вверх, 25 вниз (заголовки туров разнесены)."""
     out = []
     seen = set()
     tk = (today.year, today.month, today.day)
@@ -607,13 +557,13 @@ def team_results(cal_md, name, today, limit=5):
                 a, b = int(sm.group(1)), int(sm.group(2))
                 mine, his = (a, b) if is_home else (b, a)
                 date = None
-                for j in range(i, max(-1, i - 80), -1):
+                for j in range(i, max(-1, i - 120), -1):
                     date = bot.line_date(lines[j].strip(), today)
                     if date:
                         break
                 if not date:
                     for j in range(i + 1,
-                                   min(len(lines), i + 20)):
+                                   min(len(lines), i + 25)):
                         date = bot.line_date(lines[j].strip(),
                                              today)
                         if date:
@@ -909,7 +859,7 @@ def key_players_block(team_id, cal_rows):
                if p["num"] is not None else "")
             + " — " + str(total) + " "
             + bot.plural(total, "очко", "очка", "очков")
-            + " (голов — " + str(p["g"]) + ", передач — " + str(p["a"])
+            + " (голы — " + str(p["g"]) + ", пасы — " + str(p["a"])
             + ")")
     return ("🥇 <b>КЛЮЧЕВЫЕ ИГРОКИ СОПЕРНИКА</b>\n\n"
             + "\n".join(lines))
@@ -940,11 +890,10 @@ def status_block(opp_row, our_row, form_rows):
     return s
 
 
-def build_post(match_url, cal_md="", opp_hint=None,
-               mdate=None, mtime=None, venue=None):
+def build_post(match_url, cal_md="", opp_hint=None):
     """Соперник: приоритет — team_id из строки календаря (opp_hint),
-    затем разбор страницы матча. Дата/время — со страницы матча;
-    если даты нет, но есть время/площадка — строка с часами."""
+    затем разбор страницы матча. Дата/время/площадка в пост не
+    выводятся (v1.33)."""
     md = fetch_md(match_url, must_contain="teams/application")
     if not md:
         print("Пост соперника: страница матча не скачалась")
@@ -983,28 +932,8 @@ def build_post(match_url, cal_md="", opp_hint=None,
     disp_team = re.sub(r" Казань$", "", opp_team)
     today = datetime.now(bot.MSK).date()
     cal_rows = team_results(cal_md, opp_team, today) if cal_md else []
-    # Дата и время: календарь, затем страница матча (без доп. трат)
-    pd, pt = match_page_info(md, today)
-    d = mdate or pd
-    t = mtime or pt
     blocks = ["🎯 <b>СОПЕРНИК НЕДЕЛИ — «" + bot.esc(disp_team)
               + "»</b>"]
-    if d:
-        line = "📅 " + str(d[2]) + " " + MONTH_GEN.get(d[1], "")
-        if t:
-            line += (", " + format(t[0], "02d") + ":"
-                     + format(t[1], "02d"))
-        if venue:
-            line += ", " + venue
-        blocks.append(line.strip(", "))
-    elif t or venue:
-        parts = []
-        if t:
-            parts.append(format(t[0], "02d") + ":"
-                         + format(t[1], "02d"))
-        if venue:
-            parts.append(venue)
-        blocks.append("🕒 " + ", ".join(parts))
     try:
         tmd = tables_text_cached()
         stand = parse_standings_local(tmd, our_team, opp_team) \
@@ -1102,8 +1031,7 @@ def main():
     try:
         post = build_post(match_url, cal,
                           opp_hint=(opp_name, opp_tid)
-                          if opp_name or opp_tid else None,
-                          mdate=mdate, mtime=mtime, venue=venue)
+                          if opp_name or opp_tid else None)
     except Exception:
         print("Пост соперника не собрался:")
         print(traceback.format_exc())
