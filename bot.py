@@ -1,140 +1,74 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.59 (26.12.2026)"
+VERSION = "bot-2.60 (26.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
-# Вторая группа-зеркало: посты дублируются туда, если секрет задан.
-# Если CHANNEL_2 пуст — бот просто шлёт только в основную группу
+# Группа-зеркало и основной канал ФК: в prod боевые посты идут
+# в CHANNEL_2 + CHANNEL_3, CHANNEL — только тестовая площадка
 CHANNEL_2 = os.environ.get("CHANNEL_2", "")
-# Основной канал ФК: боевые посты уходят сюда вместе с CHANNEL_2.
-# CHANNEL — только тестовая площадка (реплеи), в prod не входит.
 CHANNEL_3 = os.environ.get("CHANNEL_3", "")
-# Адрес Telegram API: через Cloudflare Worker, если задан TG_API_URL
 TG_API = os.environ.get("TG_API_URL", "https://api.telegram.org")
-# Секрет прокси из воркера (заголовок x-proxy-secret)
 TG_PROXY_SECRET = os.environ.get("TG_PROXY_SECRET", "")
-# Ключ Jina Reader: страховой режим. Анонимный доступ пробуем первым,
-# с ключом — только когда обе анонимные ступени не взяли
 JINA_KEY = os.environ.get("JINA_API_KEY", "")
-# Ключ Firecrawl: платная резервная ступень после анонимного Jina.
-# Бесплатные пути (воркер, прокси, direct, анонимный Jina) — всегда
-# первыми; Firecrawl включается, только если они отдали заглушки
+# Firecrawl — платная резервная ступень после бесплатных путей
 FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
-# Эндпоинты Firecrawl по приоритету: v2 актуален, v1 — запасной
-# (раньше стоял один v1 и API отвечал 410 Gone)
+# Эндпоинты по приоритету: v2 актуален, v1 — запасной (410 у старого)
 FIRECRAWL_APIS = ["https://api.firecrawl.dev/v2/scrape",
                   "https://api.firecrawl.dev/v1/scrape"]
-# Бюджет платных трат за прогон: живой цикл перечитывает страницы
-# каждую минуту — без бюджета упорные заглушки сожгли бы кредиты.
-# После исчерпания ступень молчит до конца прогона
-FIRECRAWL_MAX_PER_RUN = 15
-# Фото анонса: URL картинки из секрета ANNOUNCE_PHOTO (обновляется
-# раз в неделю) или локальный файл assets/preview.jpg в репозитории.
-# Локальный файл имеет приоритет — его видно сразу в git
+FIRECRAWL_MAX_PER_RUN = 15  # бюджет платных трат за прогон
+# Фото анонса: файл assets/preview.jpg (приоритет) или секрет
 ANNOUNCE_PHOTO_URL = os.environ.get("ANNOUNCE_PHOTO", "").strip()
 ANNOUNCE_PHOTO_FILE = "assets/preview.jpg"
 CALENDAR_URL = "https://ollf.ru/tournament/1067343/calendar"
 TABLES_URL = "https://ollf.ru/tournament/1067343/tables"
 OUR_KEY = "ITPROVIDER"
-# Режимы работы:
-#   "prod"      -> боевой: календарь + реальные посты в канал
-#   "test_log"  -> полный боевой сценарий на реальном матче,
-#                  но посты только в лог (проверка без рассылки)
-#   "test_live" -> РЕПЛЕЙ полного матч-дня на MATCH_URL (адрес можно
-#                  задать переменной BOT_TEST_MATCH), посты только в лог
-# Режим берём из окружения: ручной запуск workflow выбирает режим
-# в выпадающем списке (prod / test_log / test_live), плановые прогоны
-# по cron — prod. Значение в коде — фолбэк для локального запуска.
+# prod — боевой; test_log — полный сценарий, посты только в лог;
+# test_live — реплей матча MATCH_URL, посты только в лог
 MODE = os.environ.get("BOT_MODE", "test_log").strip().strip('"').lstrip("\\")
-# Для совместимости со старыми проверками
 PAST_MATCH = MODE != "test_log"
-# Матч для реплея: из переменной окружения BOT_TEST_MATCH (ручной
-# запуск с URL в поле match_url) или запасной тестовый матч
-# (ChessBall — ФК Группа компаний 369)
 MATCH_URL = os.environ.get("BOT_TEST_MATCH", "").strip() \
     or "https://ollf.ru/match/5905529"
 START_H, START_M = 18, 0
 DURATION_MIN = 75
-# Окно состава растянуто до 20 минут до старта — при редких прогонах
-# планировщика не проскочим мимо
 LINEUP_CHECK_BEFORE = 20
-# Живой цикл: во время матч-дня бот не выходит из прогона и
-# перечитывает страницу матча раз в минуту — события уходят в канал
-# с лагом до минуты вместо 10 минут крона
 LIVE_POLL_SEC = 60
-# Страховка: после старта матча крутимся не дольше 150 минут.
-# Цикл теперь не закрывается на tend — он ждёт подтверждения финала,
-# чтобы финальный пост не уезжал на вечер при редких крон-прогонах.
 LIVE_LOOP_LIMIT_MIN = 150
-# Экономия ключа Jina в живом цикле: полный HTML — самая дорогая
-# страница, перечитываем его раз в HTML_REREAD_MIN минут; md нужен
-# только для шапки и финального счёта — раз в MD_REREAD_MIN минут.
-# Протокол — главный источник событий, перечитывается каждую итерацию.
 HTML_REREAD_MIN = 5
 MD_REREAD_MIN = 15
-# Кэш турнирной таблицы: страница таблиц — самая дорогая в пайплайне,
-# а стендинги нужны только для блока в анонсе. TTL — 48 часов.
 STANDINGS_TTL_H = 48
 VK_TRANSLATION = "https://vkvideo.ru/@club154907309/all"
-# Ссылка на трансляцию: берём из секрета STREAM_URL, если задан,
-# иначе — запасная ссылка на канал VK
 STREAM_URL = os.environ.get("STREAM_URL", VK_TRANSLATION)
-# У каждого режима своё состояние: тесты не должны оставлять «seen»
-# и пометки синка статистики в боевом prod_state.json
 STATE_FILE = {"prod": "prod_state.json",
               "test_log": "test_state.json",
               "test_live": "test_live_state.json"}[MODE]
 
-# Речевой слой: постген с клише, милстоунами и сезонной статистикой.
-# Если файла нет рядом с ботом — работаем в старом формате постов.
 try:
     import postgen as pg
 except ImportError:
     pg = None
     print("postgen.py не найден — посты пойдут старым форматом")
 
-# Поля сезонной статистики: переживают ежедневный сброс состояния
 STATS_KEYS = ("season_stats", "stats_synced_at", "stats_synced_match_urls")
-
-# Отладочные дампы: печатаем один раз за прогон, иначе живой цикл
-# на каждой пустой итерации раздувает лог сотнями тысяч символов
 _DEBUG_DUMPED = {"events": False, "lineups": False, "score": False}
-
-# Кулдаун траты ключа Jina в обходе кэша: живой цикл не должен
-# выжигать ключ каждую минуту при упорных заглушках
 _LAST_KEY_TS = {"ts": 0.0}
-
-# Счётчик трат ключа Jina за прогон: печатаем в итерациях живого цикла
-# и в конце реплея — единица сверки с расходом в кабинете Jina
 _KEY_SPENDS = {"n": 0}
-
-# Firecrawl: счётчик трат за прогон и флаг исчерпания кредитов (402)
 _FC_SPENDS = {"n": 0}
 _FC_EXHAUSTED = {"flag": False}
 
-# Служебные константы для регулярок: избегаем опасных последовательностей
+# Служебные константы регулярок: без опасных последовательностей
 BS = chr(92)
-LB = BS + "["
-RB = BS + "]"
-LP = BS + "("
-RP = BS + ")"
-S = BS + "s"
+LB, RB, LP, RP, S = BS + "[", BS + "]", BS + "(", BS + ")", BS + "s"
 
-# Время события: '4'10"', '4'10''' — минуты и секунды, любые кавычки,
-# пробелы факультативны (в лайве ОЛЛФ встречаются оба варианта)
 TIME_PAT = re.compile(r"(\d{1,3})'(?:\s*(\d{1,2})\s*[\"″'’]{1,2})?")
 SCORE_END = re.compile(r"(\d{1,2})\s*:\s*(\d{1,2})\s*$")
-# Счёт в маркдауне ОЛЛФ бывает и через двоеточие, и через дефис
-# ('1 : 1', '1 - 1', '4 - 2') — общий регэксп для обоих разделителей
 SCORE_ANY = re.compile(r"(\d{1,2})\s*[:\-–—]\s*(\d{1,2})")
 NAME = r"[А-ЯЁ][а-яё\-]+"
 NAME_RE = re.compile(NAME + r"\s+" + NAME)
 
 IMG_MD = re.compile(
     "!" + LB + "[^" + RB + "]*" + RB + LP + "[^" + RP + "]*" + RP)
-# Маркдаун-ссылка: [текст](адрес) -> текст
 PAT_LINK = re.compile(
     LB + "([^" + RB + "]*)" + RB + LP + "[^" + RP + "]*" + RP)
 PAT_P = re.compile(
@@ -148,10 +82,6 @@ PAT_TEAM = re.compile(
     re.I)
 
 # --- Живая лента онлайн-табло (HTML страницы матча) ---
-# Блок события: <li class="match-broadcast__event">...</li>.
-# Внутри: время (event-min), тип — класс svg-иконки ('goal' и др.),
-# автор (comment-primary), ассистент (comment-muted) и бейдж команды
-# с team_id в URL логотипа (st.joinsport.io/team/<id>/...)
 LIVE_BLOCK = re.compile(
     r'<li class="match-broadcast__event">(.*?)</li>', re.S)
 LIVE_MIN = re.compile(r'event-min[^>]*>\s*(\d+)\'\s*(\d+)?')
@@ -161,7 +91,6 @@ LIVE_PRIMARY = re.compile(
 LIVE_MUTED = re.compile(r'comment-muted">\s*([^<]+?)\s*<')
 LIVE_TEAM = re.compile(r'comment-logo"><img src="[^"]*/team/(\d+)/')
 
-# team_id нашей команды — фолбэк, если на странице не найден
 OUR_TEAM_ID = 1381365
 
 CARD_RED = ("кк", "красн", "🟥", "red card", "удал",
@@ -169,8 +98,6 @@ CARD_RED = ("кк", "красн", "🟥", "red card", "удал",
 CARD_YELLOW = ("жк", "жёлт", "желт", "жолт", "🟨", "yellow card",
                "предупреждение", "card-yellow", "card_yellow",
                "yellowcard")
-# Автогол: проверяется первым — строка содержит счёт, и без своей
-# ветки она уходила бы в обычный гол
 WORD_AUTOGOAL = "автогол"
 
 JUNK = ("кубок", "чемпионат", "лига", "турнир", "календарь", "группа",
@@ -188,19 +115,15 @@ CITY_WORDS = ("нижнекамск", "казань", "альметьевск", 
               "москва", "татарстан", "чемпионат", "лига", "турнир",
               "матч", "соперник", "емпионат")
 
-# Шапка матч-дня: '15 ноября / воскресенье / 20:00'.
-# Разделитель нежадный и без двоеточия — не съедает цифру из времени
+# Шапка матч-дня: '15 ноября / воскресенье / 20:00'
 DT_LINE = re.compile(
     r"(\d{1,2})\s+(" + MONTH_RE + r")[^:]{0,30}?(\d{1,2}):(\d{2})",
     re.I)
-# Числовой фолбэк: '22.11.2026' и рядом '18:00'
 NUM_DATE = re.compile(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b")
 TIME_ONLY = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
-# Площадка в контексте календаря: 'Манеж Физра', 'Стадион Тасма'
 VENUE_CTX = re.compile(
     "(Манеж|Стадион|Арена|Спорткомплекс|ФОК)" + S + "+"
     + "[A-ZА-ЯЁA-Za-z0-9][^" + S + "|,;]*")
-# Площадка в строке календаря: токен сразу после времени ('19:10 Тасма')
 VENUE_AFTER_TIME = re.compile(r"\b(\d{1,2}):(\d{2})\s+([^\s|]+)")
 VENUE_STRIP = ".,;:!?()[]|«»\"'*"
 
@@ -208,19 +131,14 @@ OUR_IS_HOME = True
 LOCATION = "уточняется"
 TIME_STR = "уточняется"
 
-# Порядок путей загрузки страниц: перебираем по очереди, удачный путь
-# запоминаем в состоянии — следующий прогон начнёт с него.
-# Firecrawl — последний путь: платная резервная ступень, включается,
-# только если все бесплатные отдали заглушку анти-бота
+# Порядок путей загрузки: удачный путь запоминается в состоянии.
+# Firecrawl — последний, платный, только после заглушек бесплатных
 PATH_PREF = ["worker", "allorigins", "codetabs", "direct", "jina",
              "firecrawl"]
 
-# Крупный счёт: кейкап-цифры. Основная реализация — в postgen,
-# здесь локальный фолбэк на случай, если postgen не найден
+
 def score_big(sc):
-    """Счёт эмодзи-цифрами: (4,3) -> '4️⃣ : 3️⃣'.
-    Кейкапы собираются из код-поинтов: цифра + вариационный
-    селектор + combining keycap — копирование не ломает символы."""
+    """Счёт кейкап-цифрами: (4,3) -> '4️⃣ : 3️⃣'."""
     def digits(n):
         return " ".join(chr(48 + int(c)) + chr(0xFE0F) + chr(0x20E3)
                         for c in str(n))
@@ -228,8 +146,6 @@ def score_big(sc):
 
 
 def stream_link():
-    """Кликабельная строка 'Ссылка на трансляцию' или пустая строка,
-    если ссылка не задана."""
     if not STREAM_URL:
         return ""
     return "📺 <a href=\"" + esc(STREAM_URL) + "\">Ссылка на трансляцию</a>"
@@ -256,8 +172,6 @@ def esc(s):
 
 
 def send(text):
-    # Маршруты рассылки: бой — в CHANNEL_2 + CHANNEL_3 (канал ФК).
-    # CHANNEL в prod не участвует (только тестовая площадка).
     if MODE == "prod":
         for ch in (CHANNEL_2, CHANNEL_3):
             if not ch:
@@ -267,23 +181,18 @@ def send(text):
             if not res.get("ok"):
                 print("Telegram error (" + str(ch) + "):", res)
         return
-    # test_log и test_live: посты только в лог, канал не трогаем
     print("[ТЕСТ] Сообщение НЕ отправлено в канал:")
     print(text.replace("<b>", "").replace("</b>", ""))
 
 
 def announce_photo():
-    """Источник фото анонса: локальный файл assets/preview.jpg, если
-    он есть в репозитории, иначе URL из секрета ANNOUNCE_PHOTO.
-    Пустая строка — анонс без фото (обычный текст)."""
+    """Фото анонса: локальный файл приоритетнее секрета ANNOUNCE_PHOTO."""
     if os.path.exists(ANNOUNCE_PHOTO_FILE):
         return ANNOUNCE_PHOTO_FILE
     return ANNOUNCE_PHOTO_URL
 
 
 def _send_photo_to(ch, photo, caption):
-    """sendPhoto в один канал. photo — URL (Telegram скачает сам)
-    или локальный файл (multipart). Возвращает ответ Telegram."""
     data = {"chat_id": ch, "parse_mode": "HTML"}
     if caption:
         data["caption"] = caption[:1024]
@@ -300,10 +209,8 @@ def _send_photo_to(ch, photo, caption):
 
 
 def send_with_photo(text, photo):
-    """Анонс с фото: фото вложением, текст — подписью (лимит 1024)
-    или отдельным сообщением, если длиннее. Если фото не ушло —
-    канал получает обычный текст, анонс не теряется ни при каких
-    обстоятельствах."""
+    """Анонс с фото: фото + подпись (лимит 1024), длинный текст —
+    следом отдельно. Если фото не ушло — канал получает обычный текст."""
     if not photo:
         send(text)
         return
@@ -321,7 +228,6 @@ def send_with_photo(text, photo):
             if res.get("ok"):
                 sent = True
                 if not caption:
-                    # Подпись не влезла: фото отдельно, текст следом
                     time.sleep(2)
                     r2 = tg("sendMessage", chat_id=ch, text=text[:3900],
                             parse_mode="HTML")
@@ -332,7 +238,6 @@ def send_with_photo(text, photo):
         except Exception as e:
             print("sendPhoto error (" + str(ch) + "):", e)
         if not sent:
-            # Фолбэк: текст без фото — анонс всё равно выходит
             res = tg("sendMessage", chat_id=ch, text=text[:3900],
                      parse_mode="HTML")
             if not res.get("ok"):
@@ -340,14 +245,8 @@ def send_with_photo(text, photo):
 
 
 def html_to_md(raw):
-    """Сырой HTML в грубый маркдаун — общий конвертер для воркера,
-    прокси и прямого запроса (ссылки и списки, как у Jina).
-    Ссылки собираем в формат Jina [текст](адрес), при этом
-    ОТНОСИТЕЛЬНЫЕ адреса дополняем до абсолютных: в сыром HTML ОЛЛФ
-    ссылки идут как '/match/123' и '/tournament/.../teams/application',
-    а все разборщики (find_our_match, PAT_TEAM, parse_team_ids)
-    ждут полный 'https://ollf.ru/...'. Без этой правки прямая загрузка
-    скачала календарь, но матч в нём не нашёлся."""
+    """HTML в грубый маркдаун (формат Jina). Относительные ссылки
+    дополняем до абсолютных: парсеры ждут полный 'https://ollf.ru/...'."""
     s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw,
                flags=re.I | re.S)
 
@@ -371,9 +270,7 @@ def html_to_md(raw):
 
 
 def worker_fetch(url):
-    """Путь через наш Cloudflare Worker (/proxy) — у OLLF анти-бот,
-    который отсекает даже IP Cloudflare (468), так что сейчас это
-    скорее заготовка на случай, если защита ослабнет."""
+    """Путь через наш Cloudflare Worker (/proxy)."""
     try:
         r = requests.get(TG_API.rstrip("/") + "/proxy",
                          params={"url": url}, timeout=40,
@@ -387,8 +284,7 @@ def worker_fetch(url):
 
 
 def proxy_fetch(url):
-    """Путь через публичный прокси allorigins. Возвращает сырой HTML
-    или пустую строку."""
+    """Путь через allorigins, возвращает сырой HTML."""
     try:
         r = requests.get("https://api.allorigins.win/raw",
                          params={"url": url}, timeout=40)
@@ -401,8 +297,7 @@ def proxy_fetch(url):
 
 
 def codetabs_fetch(url):
-    """Путь через публичный прокси codetabs — без регистрации и ключей.
-    Возвращает сырой HTML или пустую строку."""
+    """Путь через codetabs, без ключей."""
     try:
         r = requests.get("https://api.codetabs.com/v1/proxy",
                          params={"quest": url}, timeout=40)
@@ -415,8 +310,7 @@ def codetabs_fetch(url):
 
 
 def direct_fetch(url, html=False):
-    """Прямой запрос страницы, без посредников. Сайт OLLF отвечает
-    анти-ботом (468) на серверные IP — тогда пустая строка."""
+    """Прямой запрос. ОЛЛФ отвечает 468 на серверные IP — пустая строка."""
     try:
         r = requests.get(url, timeout=30, headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -426,30 +320,38 @@ def direct_fetch(url, html=False):
               "->", r.status_code, len(r.text))
         if r.status_code != 200 or not r.text.strip():
             return ""
-        if html:
-            return r.text
-        return html_to_md(r.text)
+        return r.text if html else html_to_md(r.text)
     except Exception as e:
         print("direct error:", e)
         return ""
 
 
+FC_UNWRAP = re.compile(
+    r"\[!\[([^\]]*)\]\([^)]*\)([^]]*)\]\(([^)]+)\)")
+
+
+def fc_md_clean(s):
+    """Маркдаун Firecrawl -> вид, на который настроены парсеры:
+    1) вложенные ссылки-картинки [![alt](img)](href) -> [alt](href);
+    2) бэкслэш-эскейпы ('\\-', '\\|') — без чистки даты, счёт и
+    таблицы не распознаются."""
+    if not s:
+        return s
+    s = FC_UNWRAP.sub(lambda m: "[" + (m.group(1) + m.group(2)).strip()
+                      + "](" + m.group(3) + ")", s)
+    return re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
+                  r"\1", s)
+
+
 def firecrawl_scrape(url, fmt, timeout=60):
-    """Платная резервная ступень Firecrawl. fmt: 'markdown' или
-    'rawHtml'. Возвращает контент или пустую строку.
-    Защита кредитов: флаг 402 (кредиты кончились — ступень молчит
-    до конца прогона), бюджет трат за прогон FIRECRAWL_MAX_PER_RUN,
-    повторы только после 429 с нарастающей задержкой.
-    Эндпоинты перебираются по списку FIRECRAWL_APIS (v2, затем v1):
-    устаревший эндпоинт отвечает 410 — тело ответа печатаем в лог,
-    чтобы ошибки были различимы."""
-    if _FC_EXHAUSTED["flag"]:
-        return ""
-    if not FIRECRAWL_API_KEY:
+    """Платная резервная ступень Firecrawl. fmt: 'markdown'/'rawHtml'.
+    waitFor 10000 — SafeLine WAF ОЛЛФ требует JS-челлендж, за 3 сек
+    браузер Firecrawl не успевает его пройти. Малый ответ (страница
+    челленджа) повтору не подлежит — кредиты не жжём."""
+    if _FC_EXHAUSTED["flag"] or not FIRECRAWL_API_KEY:
         return ""
     if _FC_SPENDS["n"] >= FIRECRAWL_MAX_PER_RUN:
-        print("firecrawl: бюджет прогона исчерпан (",
-              FIRECRAWL_MAX_PER_RUN, "трат) — ступень пропущена")
+        print("firecrawl: бюджет прогона исчерпан — ступень пропущена")
         return ""
     headers = {"Authorization": "Bearer " + FIRECRAWL_API_KEY,
                "Content-Type": "application/json"}
@@ -470,7 +372,7 @@ def firecrawl_scrape(url, fmt, timeout=60):
                 print("firecrawl: 429 — ждём", wait, "сек (попытка",
                       attempt + 1, "из 3)")
                 time.sleep(wait)
-                break  # к следующей внешней попытке
+                break
             if r.status_code == 402:
                 _FC_EXHAUSTED["flag"] = True
                 print("firecrawl: 402 — кредиты закончились, ступень "
@@ -479,7 +381,7 @@ def firecrawl_scrape(url, fmt, timeout=60):
             if r.status_code != 200:
                 print("firecrawl:", api, url, fmt, "->", r.status_code,
                       "| ответ:", r.text[:200].replace("\n", " "))
-                continue  # пробуем следующий эндпоинт
+                continue
             try:
                 data = r.json().get("data", {})
             except Exception:
@@ -490,74 +392,40 @@ def firecrawl_scrape(url, fmt, timeout=60):
             else:
                 content = data.get("rawHtml") or data.get("html") or ""
             _FC_SPENDS["n"] += 1
-            print("firecrawl:", api, url, fmt, "-> 200", len(content),
+            print("firecrawl:", url, fmt, "-> 200", len(content),
                   "| трат за прогон:", _FC_SPENDS["n"])
             break
-
         if content:
             if len(content) < 500:
-                # Малый ответ — печать содержимого для диагноза.
-                # Повторы отменены: челлендж WAF одинаков на каждой
-                # попытке, кредиты жечь бессмысленно. Шанс один —
-                # с длинным waitFor; не прошёл — ступень отступает
                 print("firecrawl: контент мал (", len(content),
                       "симв.) — содержимое:",
                       content[:300].replace("\n", " "))
                 return ""
             return content
-        # Сюда попадаем только после 429 (прочие ошибки выходят
-        # раньше по return) — повторяем внешнюю попытку
-        continue
+        if r is None or r.status_code == 429:
+            continue
+        return ""
     print("firecrawl: не удалось получить контент —", url)
     return ""
 
-FC_UNWRAP = re.compile(
-    r"\[!\[([^\]]*)\]\([^)]*\)([^]]*)\]\(([^)]+)\)")
-
-def fc_md_clean(s):
-    """Маркдаун Firecrawl -> вид, на который настроены парсеры
-    (формат Jina). Две операции:
-    1) вложенные ссылки-картинки [![alt](img)](href) -> [alt](href):
-       Firecrawl оборачивает логотипы команд в ссылку заявки, без
-       разворота PAT_TEAM и parse_team_ids не видят команды;
-    2) бэкслэш-эскейпы ('\\-', '\\|', '\\ '): Firecrawl экранирует
-       спецсимволы, и даты ('27\\.12\\.2026'), счёт ('\\- : -')
-       и таблицы переставали распознаваться."""
-    s = FC_UNWRAP.sub(lambda m: "[" + (m.group(1) + m.group(2)).strip()
-                      + "](" + m.group(3) + ")", s)
-    return re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
-                  r"\1", s)
 
 def mark_key_fail():
-    """Ключ Jina вернул заглушку анти-бота — уходим в кулдаун:
-    ступень с ключом не пробуем 20 минут (и в этом, и в следующих
-    прогонах, пока состояние живо). Анонимные ступени продолжают
-    работать, ключ экономится."""
+    """Ключ Jina вернул заглушку — кулдаун 20 минут на его
+    использование (переживает прогоны через состояние)."""
     try:
         s = load_state()
         s["key_fail_ts"] = time.time()
         save_state(s)
-        print("Ключ Jina вернул заглушку — кулдаун 20 минут"
-              " на его использование")
+        print("Ключ Jina вернул заглушку — кулдаун 20 минут")
     except Exception:
         pass
 
 
 def jina_reader(url, html=False, no_cache=False, must_contain=None):
-    """Jina Reader ступенями, ключ — только в крайнем случае:
-    1) до 2 анонимных попыток на исходном адресе (при no_cache=True
-       пропускаем — кэшированная копия не нужна);
-    2) до 2 анонимных попыток с обходом кэша (?r=2 или nonce);
-    3) одна попытка с ключом из секрета JINA_API_KEY — не чаще раза
-       в 20 минут после заглушки (кулдаун в состоянии) и не чаще
-       раза в 5 минут в режиме no_cache.
-    Попытки сокращены с 10 до 2: при упорной заглушке Firecrawl в
-    конце цепочки надёжнее, чем 20 повторов одного пути (экономия
-    ~3 минут на страницу).
-    must_contain проверяется на месте: заглушка с ключом помечается
-    как провал ключа — состояние переживает прогоны, крон тоже видит
-    кулдаун. 401 и «подозрительно мал» HTML переводят на следующую
-    ступень. Запросы с ключом помечены звёздочкой в логе."""
+    """Jina Reader ступенями: 2 анонимные попытки на исходном адресе,
+    2 с обходом кэша (?r=2 или nonce), 1 с ключом (не чаще раза
+    в 20 минут после заглушки). При упорной заглушке Firecrawl в
+    конце цепочки надёжнее 20 повторов одного пути."""
     h0 = {"X-Return-Format": "html" if html else "markdown",
           "X-Retain-Images": "none"}
     h1 = dict(h0)
@@ -600,8 +468,6 @@ def jina_reader(url, html=False, no_cache=False, must_contain=None):
                     if with_key:
                         _LAST_KEY_TS["ts"] = time.time()
                         _KEY_SPENDS["n"] += 1
-                    # Маркер настоящей страницы проверяем здесь:
-                    # так заглушка с ключом помечается кулдауном
                     if must_contain \
                             and must_contain.lower() not in r.text.lower():
                         print("jina: в контенте нет маркера '"
@@ -629,10 +495,8 @@ def jina_reader(url, html=False, no_cache=False, must_contain=None):
 
 
 def init_path_pref():
-    """Восстановить порядок путей загрузки из состояния прошлого прогона.
-    Порядок из старого состояния принимается только при полном
-    совпадении набора путей (список путей расширялся — firecrawl
-    добавлен последним)."""
+    """Порядок путей из состояния прошлого прогона (набор путей
+    должен совпадать полностью)."""
     global PATH_PREF
     try:
         s = load_state()
@@ -645,7 +509,7 @@ def init_path_pref():
 
 
 def remember_path(name):
-    """Удачный путь становится первым — следующие запросы идут с него."""
+    """Удачный путь становится первым."""
     global PATH_PREF
     if not PATH_PREF or PATH_PREF[0] == name:
         return
@@ -661,20 +525,10 @@ def remember_path(name):
 
 
 def jina(url, html=False, must_contain=None, no_cache=False):
-    """Общий загрузчик: перебираем пути в запомненном порядке —
-    Worker, прокси allorigins, прокси codetabs, прямой запрос,
-    Jina Reader, Firecrawl (платная резервная ступень). Имя сохранено,
-    чтобы не править вызовы по всему файлу.
-
-    must_contain — маркер настоящей страницы: если его в контенте нет,
-    это заглушка анти-бота (прокси отдают её со статусом 200). Такой
-    ответ отбрасываем, путь заглушки удачным не считаем. Для Jina
-    маркер пробрасывается в jina_reader: заглушка с ключом помечает
-    ключ кулдауном.
-
-    no_cache=True — пробрасывается в jina_reader: живой опрос матч-дня
-    идёт с уникальным nonce, мимо кэша Jina. На Firecrawl не влияет:
-    там кэша нет, каждый вызов — свежая загрузка (потому и бюджет)."""
+    """Общий загрузчик: пути в запомненном порядке (worker, прокси,
+    direct, Jina Reader, Firecrawl). must_contain — маркер настоящей
+    страницы, заглушка анти-бота им отбрасывается. no_cache=True —
+    живой опрос с nonce (для Jina; Firecrawl кэша не имеет)."""
     for name in list(PATH_PREF):
         if name == "worker":
             raw = worker_fetch(url)
@@ -704,12 +558,8 @@ def jina(url, html=False, must_contain=None, no_cache=False):
 
 
 def jina_full_html(url, no_cache=False):
-    """Полный HTML: пути в запомненном порядке, у каждого — проверка
-    на 'подозрительно мал' (защита от заглушек). Для Jina обход кэша
-    и ключ уже встроены в jina_reader — здесь просто один вызов.
-    Firecrawl отдаёт rawHtml с рендерингом JS — для страницы матча
-    этого достаточно. no_cache=True — живой опрос: nonce в каждой
-    попытке (только для Jina)."""
+    """Полный HTML: у каждого пути проверка 'подозрительно мал'.
+    Firecrawl отдаёт rawHtml с рендерингом JS."""
     best = ""
     for name in list(PATH_PREF):
         if name == "worker":
@@ -756,7 +606,6 @@ def strip_tags(html):
 
 
 def html_text(html):
-    """HTML в текст: выкидываем script/style, снимаем теги."""
     s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html,
                flags=re.I | re.S)
     return strip_tags(s)
@@ -764,9 +613,7 @@ def html_text(html):
 
 def tables_text():
     """Текст страницы таблиц: приоритет — полный HTML (порядок
-    колонок сохраняется), маркдаун — запасной вариант:
-    он может терять числовые колонки у первой таблицы.
-    Оба пути включают Firecrawl как резерв — через общий загрузчик."""
+    колонок), маркдаун — запасной вариант."""
     html = jina_full_html(TABLES_URL)
     if len(html) >= 50000:
         return html_text(html)
@@ -774,9 +621,7 @@ def tables_text():
 
 
 def flatten_table_md(s):
-    """Чистим маркдаун таблицы: убираем картинки, ссылки, черты
-    таблиц и звёздочки списков — Jina разбивает таблицы на списки,
-    и цифры между | и * ломали разбор строки команды."""
+    """Маркдаун таблицы в плоский текст: без картинок, ссылок, черт."""
     s = IMG_MD.sub(" ", s)
     s = PAT_LINK.sub(lambda m: m.group(1), s)
     s = s.replace("|", " ").replace("*", " ")
@@ -784,8 +629,10 @@ def flatten_table_md(s):
 
 
 def team_row(clean, name):
-    """Строка таблицы: 'место Имя И В Н П МЗ - МП О'.
-    Перебираем все вхождения имени — берём то, где цифры сошлись."""
+    """Строка таблицы: 'место Имя [Казань] И В Н П МЗ - МП О'.
+    Firecrawl вставляет между именем и цифрами колонку формы
+    (десять П/В/Н через дефисы) и хвост 'Казань' после короткого
+    имени — оба шума вычищаются, цифры ищем в окне до 250 символов."""
     tries = [name]
     if " Казань" in name:
         tries.append(name.replace(" Казань", ""))
@@ -796,9 +643,9 @@ def team_row(clean, name):
             before = clean[max(0, m.start() - 8): m.start()]
             pm = re.search(r"(\d{1,2})\s*$", before)
             place = int(pm.group(1)) if pm else None
-            after = clean[m.end(): m.end() + 150]
-            fm = re.match(
-                r"\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})"
+            after = clean[m.end(): m.end() + 250]
+            fm = re.search(
+                r"(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})"
                 r"\s+(\d{1,3})\s*-\s*(\d{1,3})\s+(\d{1,3})", after)
             if fm:
                 return {"place": place,
@@ -813,8 +660,6 @@ def team_row(clean, name):
 
 
 def parse_standings(tmd, t1, t2):
-    # Сетка ещё не сформирована ('Этапы турнира не сформированы') —
-    # не тратим время на разбор и не ловим чужие таблицы из сайдбара.
     if tmd and "не сформированы" in tmd:
         print("Таблица: этапы турнира не сформированы — блок опускаем")
         return {}
@@ -847,8 +692,7 @@ def standings_block(standings, t1, t2):
         return ""
     our_team = t1 if OUR_KEY in t1.upper() else t2
     opp_team = t2 if our_team == t1 else t1
-    our = standings.get(our_team)
-    opp = standings.get(opp_team)
+    our, opp = standings.get(our_team), standings.get(opp_team)
     if not our or not opp:
         return ""
 
@@ -867,18 +711,16 @@ def standings_block(standings, t1, t2):
 
     return ("📊 <b>Турнирное положение</b>\n\n🔵 " + ln(our_team, our)
             + "\n⚪ " + ln(opp_team, opp))
+
+
 def standings_with_cache(st, t1, t2):
-    """Standings с кэшем в состоянии: страница таблиц — самая дорогая
-    в пайплайне (~780 КБ), а стендинги нужны только для блока в анонсе.
-    Кэш годен STANDINGS_TTL_H часов и переживает ежедневный сброс
-    состояния. Принимается, только если обе команды совпадают."""
+    """Standings с кэшем (TTL 48 ч), переживает дневной сброс состояния."""
     cache = st.get("standings_cache") or {}
     if (cache.get("data") and cache.get("ts")
             and time.time() - cache["ts"] < STANDINGS_TTL_H * 3600
             and set(cache.get("teams") or []) >= {t1, t2}):
         age_h = (time.time() - cache["ts"]) / 3600
-        print("Таблица из кэша (возраст", format(age_h, ".1f"),
-              "ч) — страницу не качаем, экономим токены")
+        print("Таблица из кэша (возраст", format(age_h, ".1f"), "ч)")
         return cache["data"]
     tmd = tables_text()
     data = parse_standings(tmd, t1, t2) if tmd else {}
@@ -895,9 +737,7 @@ def standings_with_cache(st, t1, t2):
 
 
 def pin_tokens(text):
-    """Все значки 📍 в тексте: [(позиция, название площадки)].
-    Собираем до 3 слов подряд — получаем полное 'Манеж Физра',
-    а не обрубок 'Манеж'. Ведущие слова-города отбрасываем."""
+    """Все 📍 в тексте: [(позиция, название площадки, до 3 слов)]."""
     out = []
     i = text.find("📍")
     while i >= 0:
@@ -918,9 +758,7 @@ def pin_tokens(text):
 
 
 def find_location(texts, date_positions, quiet=False):
-    """Локация: среди всех 📍 берём ближайшую к дате матча площадку —
-    с полным названием. Затем fallback по регэкспу площадки
-    в строках текста."""
+    """Локация: 📍, ближайшая к дате матча; фолбэк — регэксп площадки."""
     best = None
     for text, dpos in zip(texts, date_positions):
         if not text or not dpos:
@@ -944,11 +782,8 @@ def find_location(texts, date_positions, quiet=False):
 
 
 def extract_match_info(md, html, t1, t2, quiet=False):
-    """Дата/время/локация со страницы матча (шапка матч-дня).
-    Шапка, рядом с которой нет ни одного имени наших команд,
-    датой матча не считается (защита от чужих шапок).
-    Для кандидатов с нулевыми очками печатаем окно — сразу видно,
-    почему наши имена рядом не нашлись (quiet отключает печать)."""
+    """Дата/время/локация со страницы матча. Шапка без имени наших
+    команд не считается (защита от чужих шапок)."""
     texts = [md]
     if html:
         texts.append(strip_tags(html))
@@ -987,8 +822,7 @@ def extract_match_info(md, html, t1, t2, quiet=False):
 
 
 def page_datetime(md, html, t1, t2):
-    """Числовой фолбэк: '22.11.2026' и рядом '18:00' —
-    для страницы предстоящего матча, где шапки матч-дня ещё нет."""
+    """Числовой фолбэк: '22.11.2026' и рядом '18:00'."""
     texts = [md] + ([strip_tags(html)] if html else [])
     for text in texts:
         if not text:
@@ -1009,33 +843,54 @@ def page_datetime(md, html, t1, t2):
     return None, None
 
 
+# Ссылка заявки: имя + team_id (для парсинга команд и их id)
+TEAM_LINK = re.compile(
+    r"\[([^\]!]+?)\]\(https://ollf\.ru/tournament/\d+/"
+    r"teams/application\?team_id=(\d+)")
+
+def _team_name_ok(nm):
+    low = nm.lower()
+    return (nm and not nm.startswith("!") and "image" not in low
+            and not low.endswith((".png", ".jpg"))
+            and len(nm) > 1)
+
+
 def parse_teams(md):
-    idx = md.find("События матча")
-    zone = md[:idx] if idx > 0 else md
-    names = []
-    for line in zone.splitlines():
-        if "teams/application?team_id=" not in line:
-            continue
-        for c in find_brackets(line):
-            c = c.strip()
-            if (c and not c.startswith("!") and "Image" not in c
-                    and ".png" not in c and c not in names):
-                names.append(c)
-    if len(names) >= 2:
-        return names[0], names[1]
+    """Имена команд со страницы матча. Маркер 'События матча' в
+    Firecrawl-маркдауне не находится, поэтому зону не режем, а
+    опираемся на наш team_id: наша команда — по OUR_TEAM_ID,
+    соперник — вторая команда в той же строке с ссылкой на матч.
+    Без этой правки Firecrawl-страница отдавала чужие команды
+    из боковых блоков (в пост улетал «Молодость» вместо соперника)."""
+    pairs = []
+    for m in TEAM_LINK.finditer(md):
+        nm = m.group(1).strip()
+        if _team_name_ok(nm) and (nm, m.group(2)) not in pairs:
+            pairs.append((nm, m.group(2)))
+    if not pairs:
+        return "Хозяева", "Гости"
+    ours = [p for p in pairs if p[1] == str(OUR_TEAM_ID)]
+    if ours:
+        our_name, our_id = ours[0]
+        for line in md.splitlines():
+            if our_name in line and "ollf.ru/match/" in line:
+                for nm, tid in pairs:
+                    if tid != our_id and nm in line:
+                        return our_name, nm
+        for nm, tid in pairs:
+            if tid != our_id:
+                return our_name, nm
+    if len(pairs) >= 2:
+        return pairs[0][0], pairs[1][0]
     return "Хозяева", "Гости"
 
 
 def parse_team_ids(md):
-    """Имя команды -> team_id из ссылок заявки в шапке матча.
-    Нужно для привязки live-событий: бейдж события содержит team_id
-    в URL логотипа — сравниваем с team_id заявки."""
+    """Имя команды -> team_id из ссылок заявки (для live-событий)."""
     ids = {}
-    for m in re.finditer(
-            r"\[([^!\]]+?)\]\(https://ollf\.ru/tournament/\d+/"
-            r"teams/application\?team_id=(\d+)", md):
+    for m in TEAM_LINK.finditer(md):
         name = m.group(1).strip()
-        if name and name not in ids:
+        if _team_name_ok(name) and name not in ids:
             ids[name] = int(m.group(2))
     return ids
 
@@ -1045,7 +900,6 @@ def is_junk(name):
     return any(w in low for w in JUNK)
 
 
-# Маркеры конца зоны составов — за ними идёт футер/боковая панель
 LINEUP_STOP = ("распечатать протокол", "турнирная таблица",
                "о турнире", "календарь")
 
@@ -1126,10 +980,8 @@ def md_events(md):
     out, score = [], [0, 0]
     for raw in md.splitlines():
         s = raw.strip()
-        # События приходят и списком ('* ...'), и таблицей ('| ... |') —
-        # снимаем ячейки и проверяем минутный формат. TIME_PAT ('4'10"')
-        # специфичен для строк событий, в боковых таблицах такого
-        # формата нет — случайных срабатываний не будет
+        # События идут списком и таблицей — снимаем ячейки; TIME_PAT
+        # специфичен для строк событий, ложных срабатываний нет
         if "|" in s:
             s = s.replace("|", " ").strip()
         m = TIME_PAT.search(s)
@@ -1138,19 +990,16 @@ def md_events(md):
         sec = int(m.group(2)) if m.group(2) else 0
         minute = int(m.group(1)) + (1 if sec > 0 else 0)
         tstr = m.group(0)
-        # Убираем картинки: в лайв-протоколе имена идут простым текстом
         clean = IMG_MD.sub(" ", s)
         players = [c.strip() for c in find_brackets(clean)
                    if NAME_RE.fullmatch(c.strip())]
         if not players:
-            # Лайв-формат: пары Имя Фамилия простым текстом после времени
-            players = [p.group(0) for p in NAME_RE.finditer(clean[m.end():])]
+            players = [p.group(0)
+                       for p in NAME_RE.finditer(clean[m.end():])]
         low = s.lower()
         scoring = None
         ms = SCORE_END.search(s)
         if not ms:
-            # Счёт может быть '1:1', '1 - 1' и не в конце строки —
-            # ищем общий регэксп по всей строке
             for ms in SCORE_ANY.finditer(clean):
                 pass
         if ms:
@@ -1169,9 +1018,8 @@ def md_events(md):
         elif scoring:
             et = "goal"
         elif len(players) == 2:
-            et = "subst"  # две фамилии без счёта — вероятная замена
+            et = "subst"
         elif len(players) == 1:
-            # Одна фамилия без счёта: возможно, карточка — решит HTML
             et = "card"
         else:
             et = "unknown"
@@ -1192,9 +1040,6 @@ def merge_events(md, proto):
         for e in src:
             if e["et"] in ("unknown", "subst"):
                 continue
-            # Ключ дедупликации включает счёт на момент события:
-            # два гола одной минуты и одного игрока (2:1 и 3:1)
-            # больше не склеиваются — раньше второе съедалось
             key = (e["minute"], e["et"], tuple(e["players"]),
                    tuple(e.get("score") or []))
             if key in seen:
@@ -1220,12 +1065,8 @@ def merge_events(md, proto):
 
 
 def live_events(html):
-    """Живая лента из HTML страницы матча (вкладка 'Онлайн').
-    Тип события — по классу svg-иконки ('goal' и т.п.), автор — из
-    comment-primary, ассистент — из comment-muted, команда — по
-    team_id в URL логотипа бейджа. Лента идёт новыми сверху —
-    переворачиваем в порядок по возрастанию минут. Замены пропускаем,
-    неизвестная иконка печатается в лог (для отладки)."""
+    """Живая лента из HTML (вкладка 'Онлайн'). Лента идёт новыми
+    сверху — переворачиваем. Замены пропускаем."""
     if not html or "match-broadcast__event" not in html:
         return []
     out = []
@@ -1241,12 +1082,11 @@ def live_events(html):
             et = "yellow"
         elif "red" in ico or "rc" in ico or "redcard" in ico:
             et = "red"
-        elif ("subst" in ico or "replace" in ico
-              or "change" in ico):
+        elif ("subst" in ico or "replace" in ico or "change" in ico):
             et = "subst"
         else:
-            print("Лайв: НЕИЗВЕСТНАЯ иконка '" + ico
-                  + "' (для отладки):", chunk[:250])
+            print("Лайв: НЕИЗВЕСТНАЯ иконка '" + ico + "' (для отладки):",
+                  chunk[:250])
             continue
         if et == "subst":
             continue
@@ -1266,9 +1106,9 @@ def live_events(html):
     out.reverse()
     return out
 
+
 def name_variants(name):
-    """Варианты имени команды: полное, без города ('г.Казань'),
-    первые два слова."""
+    """Варианты имени: полное, без 'г.Казань', первые два слова."""
     vs = [name]
     n = re.sub(r"\s*г\.\s*\S+\s*$", "", name).strip()
     if n and n not in vs:
@@ -1287,6 +1127,7 @@ def find_name_pos(text, name):
         if i >= 0:
             return i
     return -1
+
 
 def html_score(html, t1=None, t2=None):
     if not html:
@@ -1342,14 +1183,9 @@ def classify_card(html, tstr, player):
 
 
 def final_score_from_page(md, t1=None, t2=None):
-    """Фолбэк итогового счёта из шапки страницы матча (зона до
-    'События матча'). ОЛЛФ в маркдауне пишет счёты и '1 : 1', и
-    '1 - 1' (дефис — стандартный разделитель в таблицах и шапках),
-    поэтому принимаем оба. Счёт принимается, только если он стоит
-    МЕЖДУ полными именами обеих команд: проверка по отдельным словам
-    пропускала цифры чужого сайдбара ('Казань' в ссылках турниров,
-    названия соперника — в личных встречах). Цифры больше 15 отсекаем,
-    чтобы не принять за счёт время '20:00'."""
+    """Фолбэк итогового счёта из шапки страницы (до 'События матча').
+    Принимаются '1 : 1' и '1 - 1'; счёт только между полными именами
+    обеих команд; >15 отсекаем (защита от времени '20:00')."""
     if not md:
         return None
     idx = md.find("События матча")
@@ -1360,8 +1196,7 @@ def final_score_from_page(md, t1=None, t2=None):
             continue
         if t1 and t2:
             lo = max(0, m.start() - 250)
-            hi = m.end() + 200
-            win = zone[lo:hi]
+            win = zone[lo: m.end() + 200]
             p1 = find_name_pos(win, t1)
             p2 = find_name_pos(win, t2)
             if p1 < 0 or p2 < 0:
@@ -1383,9 +1218,7 @@ def final_score_from_page(md, t1=None, t2=None):
 
 
 def render_post(ev):
-    """Фолбэк-посты в новом едином стиле (если postgen недоступен):
-    заголовок жирным -> минута -> действие -> счёт кейкапами -> клише.
-    Без разделителей-линий."""
+    """Фолбэк-посты, если postgen недоступен."""
     m = ev["minute"]
     ml = "⏱ " + str(m) + "' минута"
     p_b = "<b>" + esc(ev["player"]) + "</b>" \
@@ -1393,17 +1226,14 @@ def render_post(ev):
     if ev["et"] == "goal":
         sc = score_big(ev["score"])
         if ev["ours"]:
-            if ev.get("assist"):
-                act = (p_b + " забивает — с паса <b>"
-                       + esc(ev["assist"]) + "</b>.")
-            else:
-                act = p_b + " забивает."
-            head = "🔥 <b>ГО-О-О-Л!</b>"
-            closer = "Кто верил — тот не зря верил! 🔥"
+            act = (p_b + " забивает — с паса <b>" + esc(ev["assist"])
+                   + "</b>.") if ev.get("assist") else p_b + " забивает."
+            head, closer = "🔥 <b>ГО-О-О-Л!</b>", \
+                "Кто верил — тот не зря верил! 🔥"
         else:
             act = "Соперник делает счёт."
-            head = "🥅 <b>ГОЛ В НАШИ ВОРОТА</b>"
-            closer = "Отстаём — значит, пора прибавить! 💪"
+            head, closer = "🥅 <b>ГОЛ В НАШИ ВОРОТА</b>", \
+                "Отстаём — значит, пора прибавить! 💪"
         return head + "\n\n" + ml + "\n\n" + act + "\n\n" + sc \
             + "\n\n" + closer
     if ev["et"] == "yellow":
@@ -1444,15 +1274,13 @@ def render_post(ev):
 def build_events(md, html, proto, lineup, t1=None, t2=None):
     our_names = set(n for _, n, _ in lineup) if lineup else set()
     if not our_names:
-        print("ВНИМАНИЕ: состав пуст — «наши/соперник» определяем "
-              "по team_id бейджа")
+        print("ВНИМАНИЕ: состав пуст — «наши/соперник» по team_id бейджа")
     team_ids = parse_team_ids(md)
     our_tid = None
     for name, tid in team_ids.items():
         if OUR_KEY in name.upper():
             our_tid = tid
     if our_tid is None:
-        # Наша команда в этом матче — та же, что и в анонсе
         our_name = t1 if OUR_IS_HOME else t2
         our_tid = team_ids.get(our_name) if our_name else None
     if our_tid is None:
@@ -1468,8 +1296,6 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
     if live_evs:
         print("Лайв-события из HTML:", len(live_evs))
     proto_evs = merge_events(md, proto)
-    # Карточка из протокола, у которой на той же минуте и с тем же
-    # игроком в лайв-ленте уже есть событие — это дубль гола без счёта
     if live_evs:
         proto_evs = [e for e in proto_evs
                      if e["et"] != "card"
@@ -1483,8 +1309,7 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
     score = [0, 0]
     for e in sorted(raw_evs, key=lambda e: e["minute"]):
         player = e["players"][0] if e["players"] else "?"
-        ev = {"et": e["et"], "minute": e["minute"],
-              "player": player,
+        ev = {"et": e["et"], "minute": e["minute"], "player": player,
               "assist": e["players"][1] if len(e["players"]) > 1
               else None}
         if e["et"] == "card":
@@ -1498,10 +1323,6 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
             ev["ours"] = OUR_IS_HOME == (e["scoring"] == "home")
         else:
             ev["ours"] = any(p in our_names for p in e["players"])
-        # Счёт после события считаем на копии — до решения о дубле.
-        # Ключ дедупликации теперь «минута-тип-игрок-счёт»: голы
-        # одной минуты и одного игрока (2:1 и 3:1) разошлись,
-        # а дубль из второй ленты не задваивает счёт
         cand = score[:]
         if ev["et"] in ("goal", "autogoal"):
             if "team_id" in e and e.get("team_id") is not None \
@@ -1529,16 +1350,11 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
 
 
 def post_events(events, st, match_url, do_send=True):
-    """Публикация событий: голы, автоголы и карточки — через postgen,
-    при сбое — откат в старый формат render_post. Здесь же копится
-    статистика матча: вход для сезонных цифр и милстоунов. Автоголы
-    в статистику не идут."""
+    """Публикация событий через postgen, при сбое — render_post."""
     counts = {}
     prev_our, prev_opp = 0, 0
     prev_goal, prev_goal_min, we_led = None, None, False
     for ev in events:
-        # Счётчики матча обновляем ДО поста: сезонная цифра в посте
-        # должна включать и текущий гол/пас
         if ev["et"] == "goal" and ev["ours"]:
             c = counts.setdefault(ev["player"],
                                   {"goals": 0, "assists": 0, "yellow": 0})
@@ -1551,9 +1367,6 @@ def post_events(events, st, match_url, do_send=True):
             counts.setdefault(ev["player"],
                               {"goals": 0, "assists": 0,
                                "yellow": 0})["yellow"] += 1
-        # Ключ опубликованных постов со счётом: два гола одной минуты
-        # и одного игрока (2:1 и 3:1) имеют одинаковый префикс
-        # «минута-тип-игрок» — без счёта пост второго гола съедался
         eid = (str(ev["minute"]) + "-" + ev["et"] + "-" + ev["player"]
                + "-" + str(tuple(ev["score"])))
         if eid not in st["seen"]:
@@ -1603,7 +1416,6 @@ def post_events(events, st, match_url, do_send=True):
                     print("---- ПОСТ ----")
                     print(post.replace("<b>", "").replace("</b>", ""))
                 st["seen"].append(eid)
-        # Контекст для классификатора — после поста
         if ev["et"] in ("goal", "autogoal"):
             cur = ev["score"]
             o, p = (cur[0], cur[1]) if OUR_IS_HOME else (cur[1], cur[0])
@@ -1615,8 +1427,6 @@ def post_events(events, st, match_url, do_send=True):
 
 
 def sync_stats_safe(st, force=False, match_url=""):
-    """Синк сезонной статистики со страницы заявки. Сбой не роняет
-    бот — посты просто выйдут без сезонных цифр."""
     if pg is None:
         return
     try:
@@ -1654,10 +1464,7 @@ def line_date(s, today):
 
 
 def venue_from_context(ctx, dctx):
-    """Площадка из контекста строки календаря. Приоритет: токен сразу
-    ПОСЛЕ времени в строке матча ('19:10 Тасма') — в широком контексте
-    VENUE_CTX может подхватить площадку соседнего матча. Если токена
-    после времени нет — fallback на VENUE_CTX."""
+    """Площадка: приоритет — токен сразу после времени в строке."""
     mtm = VENUE_AFTER_TIME.search(ctx)
     if mtm:
         tok = mtm.group(3).strip(VENUE_STRIP)
@@ -1671,12 +1478,10 @@ def venue_from_context(ctx, dctx):
 
 
 def find_our_match(cal_md, today):
-    """Ищем наш матч в календаре. Время и площадка — в соседних ячейках,
-    дата — в ближайшем заголовке секции выше строки матча.
-    Приоритет: матч с датой «сегодня», затем ближайший будущий.
-    Матч без распознанной даты (сыгранный или далёкий) больше
-    не подставляется как «матч на сегодня» — раньше бот из-за
-    этого застревал на чужом матче на весь день."""
+    """Наш матч в календаре: время/площадка — в соседних ячейках,
+    дата — в ближайшем заголовке выше. Приоритет: сегодня, затем
+    ближайший будущий. Матч без даты больше не подставляется как
+    «сегодняшний»."""
     cands = []
     lines = cal_md.splitlines()
     for i, raw in enumerate(lines):
@@ -1718,12 +1523,10 @@ def find_our_match(cal_md, today):
         future = sorted([c for c in cands if c["date"] and c["date"] > tk],
                         key=lambda c: c["date"])
         if not future:
-            # Фолбэк: будущий матч без распознанной даты — берём первый
-            # со счётом «- : -» (календарь идёт по возрастанию дат)
             upcoming_nodate = [c for c in cands if c["upcoming"]]
             if not upcoming_nodate:
                 print("В календаре нет нашего матча ни на сегодня, "
-                      "ни в будущем (кандидатов с именем:", len(cands), ")")
+                      "ни в будущем (кандидатов:", len(cands), ")")
                 return "", None, None, None
             pick = upcoming_nodate[0]
         else:
@@ -1764,10 +1567,7 @@ def hour_reminder(time_str, loc):
 
 
 def final_post_text(sc, our_team, opp_team):
-    """Текст «МАТЧ ЗАВЕРШЁН» — общий для боевого режима и реплея.
-    Счёт нормализуется под нашу сторону (наши голы первыми), вердикт
-    всегда со счётом и именами — путаницы «хозяин : гость» больше нет,
-    при любом исходе (победа, ничья, поражение) формулировка своя."""
+    """«МАТЧ ЗАВЕРШЁН»: счёт нормализуется (наши голы первыми)."""
     our, opp = (sc[0], sc[1]) if OUR_IS_HOME else (sc[1], sc[0])
     if our > opp:
         emj = "🎉"
@@ -1791,15 +1591,13 @@ def final_post_text(sc, our_team, opp_team):
 
 
 def started_post_text(t1, t2):
-    """Текст «МАТЧ НАЧАЛСЯ» — общий для боевого режима и реплея."""
     return ("🏟️ <b>МАТЧ НАЧАЛСЯ!</b>\n\n🆚 <b>" + esc(t1) + " — "
             + esc(t2) + "</b>\n\nДержим кулаки за команду! 👊")
 
 
 def load_page_bundle(match_url):
-    """Общая загрузка страницы матча для тестовых режимов:
-    маркдаун, полный HTML, команды, шапка (дата/время/локация),
-    таблица, протокол, состав. Возвращает словарь или None."""
+    """Загрузка страницы матча для тестовых режимов: md, HTML, шапка,
+    таблица, протокол, состав."""
     global OUR_IS_HOME
     init_path_pref()
     md = jina(match_url, must_contain="teams/application")
@@ -1829,8 +1627,6 @@ def load_page_bundle(match_url):
         except Exception:
             print("Ошибка числового фолбэка (продолжаем):")
             print(traceback.format_exc())
-    # Локация в реплее: страница матча площадку без слова «стадион»
-    # не отдаёт — подтягиваем календарь, как это делает боевой матч-день
     if loc == "уточняется":
         try:
             cal = jina(CALENDAR_URL, must_contain=OUR_KEY)
@@ -1841,7 +1637,7 @@ def load_page_bundle(match_url):
                     loc = cal_venue
                     print("Локация из календаря:", loc)
         except Exception:
-            print("Ошибка получения локации из календаря (продолжаем):")
+            print("Ошибка локации из календаря (продолжаем):")
             print(traceback.format_exc())
     time_str = "уточняется"
     if mtime:
@@ -1861,44 +1657,34 @@ def load_page_bundle(match_url):
 
 def replay_full():
     """Реплей полного матч-дня на сыгранном матче: все посты боевого
-    режима в боевом порядке печатаются в лог (канал не трогаем).
-    Данные — реальные, со страницы реплея: шапка, таблица, протокол,
-    состав, заявка. Анонс при наличии фото (assets/preview.jpg или
-    секрет ANNOUNCE_PHOTO) печатается как «анонс с фото»."""
+    режима в боевом порядке, только в лог."""
     b = load_page_bundle(MATCH_URL)
     if not b:
         return
     t1, t2 = b["t1"], b["t2"]
     opp = t2 if OUR_IS_HOME else t1
-    # --- 1. АНОНС ---
     standings_text = ""
     if b["standings"]:
         standings_text = standings_block(b["standings"], t1, t2)
     post = announcement(opp, b["mdate"], b["time_str"], b["loc"],
                         standings_text)
     photo = announce_photo()
-    if photo:
-        print("---- АНОНС (с фото:", photo, ") ----")
-    else:
-        print("---- АНОНС ----")
+    print("---- АНОНС" + (" (с фото: " + photo + ")" if photo else "")
+          + " ----")
     send_with_photo(post, photo)
     time.sleep(3)
-    # --- 2. НАПОМИНАНИЕ ЗА ЧАС ---
     print("---- НАПОМИНАНИЕ ЗА ЧАС ----")
     send(hour_reminder(b["time_str"], b["loc"]))
     time.sleep(3)
-    # --- 3. СОСТАВ ---
     if b["lineup"]:
         print("---- СОСТАВ ----")
         send_lineup(b["lineup"])
     else:
         print("СОСТАВ не распознан — пост состава пропущен")
     time.sleep(3)
-    # --- 4. МАТЧ НАЧАЛСЯ ---
     print("---- МАТЧ НАЧАЛСЯ ----")
     send(started_post_text(t1, t2))
     time.sleep(2)
-    # --- 5. СОБЫТИЯ (голы, карточки, автоголы, милстоуны) ---
     events = build_events(b["md"], b["html"], b["proto"], b["lineup"],
                           t1, t2)
     for e in events:
@@ -1913,10 +1699,6 @@ def replay_full():
           "season_stats": {}, "stats_synced_match_urls": []}
     sync_stats_safe(st, match_url=MATCH_URL)
     post_events(events, st, MATCH_URL, do_send=True)
-    # --- 6. МАТЧ ЗАВЕРШЁН ---
-    # Счёт: из событий. Лайв-лента счёта в строках не содержит, поэтому
-    # нулевой или пустой счёт из событий — повод заглянуть в шапку
-    # страницы (там он обновляется в реальном времени)
     sc = events[-1]["score"] if events else None
     if not sc or sc == [0, 0]:
         fs = final_score_from_page(b["md"], t1, t2) \
@@ -1928,12 +1710,9 @@ def replay_full():
         return
     time.sleep(3)
     print("---- МАТЧ ЗАВЕРШЁН ----")
-    # Имена в вердикте — наша команда первой (как в боевом финале),
-    # иначе реплей называет победителем команду-хозяина
     our_team = t1 if OUR_IS_HOME else t2
     opp_team = t2 if our_team == t1 else t1
     send(final_post_text(sc, our_team, opp_team))
-    # Финальный синк: страница заявки уже включает сыгранный матч
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
     print("Трат ключа Jina за реплей:", _KEY_SPENDS["n"])
     print("Трат Firecrawl за реплей:", _FC_SPENDS["n"])
@@ -1941,14 +1720,10 @@ def replay_full():
 
 def clear_match_cache(st0):
     """Убрать матч из состояния (сыгран или без даты)."""
-    st0.pop("match_url", None)
-    st0.pop("match_url_date", None)
-    st0.pop("match_mdate", None)
-    st0.pop("match_time", None)
-    st0.pop("match_venue", None)
-    st0.pop("no_match_date", None)
-    st0.pop("no_match_ts", None)
-    st0.pop("match_pending_ts", None)
+    for k in ("match_url", "match_url_date", "match_mdate",
+              "match_time", "match_venue", "no_match_date",
+              "no_match_ts", "match_pending_ts"):
+        st0.pop(k, None)
 
 
 def main():
@@ -1973,13 +1748,8 @@ def main():
     now = datetime.now(MSK)
     tk = now.strftime("%Y-%m-%d")
     tk_tuple = (now.year, now.month, now.day)
-    # Логика матча по состоянию:
-    #   кэш с датой в прошлом  -> чистим, ищем следующий в календаре;
-    #   кэш с датой в будущем  -> печатаем матч и ждём день игры;
-    #   кэш с датой «сегодня»  -> работаем матч-день;
-    #   кэш без даты           -> ненадёжен, перепроверяем календарь.
-    # Календарь при поиске качаем не чаще раза в 2 часа (no_match_ts):
-    # матч, добавленный на сайте днём, не потеряется до полуночи.
+    # Логика матча по состоянию: сыгран -> чистим; в будущем -> ждём;
+    # сегодня -> матч-день; без даты -> ждём до 2 часов и перепроверяем
     st0 = load_state()
     match_url = ""
     mdate = mtime = cal_venue = None
@@ -2014,13 +1784,9 @@ def main():
                   else "уточняется",
                   "| площадка:", cal_venue or "уточняется")
         else:
-            # Кэш без даты — матч ещё не назначен на сайте («Не задано»).
-            # Не гоняем календарь и страницы каждые 10 минут: ждём
-            # до 2 часов, потом перепроверяем — дата могла появиться.
             ts = st0.get("match_pending_ts", 0)
             if ts and time.time() - ts < 7200:
-                print("Матч в кэше без даты — на сайте он ещё не назначен,"
-                      " перепроверим через",
+                print("Матч в кэше без даты — перепроверим через",
                       format((7200 - (time.time() - ts)) / 60, ".0f"),
                       "минут")
                 return
@@ -2048,12 +1814,9 @@ def main():
             print(cal[:3000])
             return
         if mdate is None:
-            # Даты нет в кэше — проверим её по странице матча ниже
             print("Матч найден, но дата в календаре не распознана —",
                   match_url, "— дата будет проверена по странице матча")
         elif mdate < tk_tuple:
-            # Матч датирован прошлым, но не сыгран ('- : -') — вероятен
-            # перенос: дату не кэшируем, ждём появления новой на сайте
             st0["match_url"] = match_url
             st0["match_url_date"] = tk
             st0["match_pending_ts"] = time.time()
@@ -2063,7 +1826,6 @@ def main():
                   "— вероятно перенос, перепроверяем через 2 часа")
             return
         elif mdate != tk_tuple:
-            # Будущий матч: кэшируем и молчим до дня игры
             st0["match_url"] = match_url
             st0["match_url_date"] = tk
             st0["match_mdate"] = list(mdate)
@@ -2091,13 +1853,8 @@ def main():
             st0.pop("no_match_date", None)
             st0.pop("match_pending_ts", None)
             save_state(st0)
-    # Страница матча: до двух попыток — источник иногда отдаёт
-    # урезанную версию без шапки, тогда дата не распознаётся.
-    # Полный HTML на этом этапе НЕ качаем: он нужен только для
-    # карточек и уточнения локации, а без подтверждённой даты бот
-    # всё равно выйдет. Экономим попытки и ключ Jina.
-    # Маркер 'teams/application': без него имена команд всё равно
-    # не извлечь, так что такой ответ бесполезен.
+    # Страница матча: до двух попыток; полный HTML пока не качаем —
+    # без подтверждённой даты он бесполезен
     global OUR_IS_HOME, START_H, START_M, TIME_STR
     t1 = t2 = None
     md = html = ""
@@ -2141,13 +1898,9 @@ def main():
     if not md or not t1:
         print("Не удалось получить страницу матча — выходим")
         return
-    # Дату должны знать точно: без неё — ни анонса, ни постов
     eff_date = mdate or page_date
     if eff_date is None:
         print("Дату матча определить не удалось — выходим без постов")
-        # Матч есть, но дата ещё не назначена: запоминаем, чтобы не
-        # качать календарь и страницы каждые 10 минут. Дата появится —
-        # перепроверка произойдёт не позже чем через 2 часа.
         st0["match_url"] = match_url
         st0["match_url_date"] = tk
         st0["match_pending_ts"] = time.time()
@@ -2166,8 +1919,7 @@ def main():
         save_state(st0)
         return
 
-    # Дата подтверждена как «сегодня»: теперь качаем полный HTML —
-    # он нужен для лайв-ленты, карточек и уточнения локации
+    # Дата = сегодня: качаем полный HTML (лайв-лента, карточки, локация)
     html = jina_full_html(match_url)
     if html:
         try:
@@ -2182,8 +1934,6 @@ def main():
             print("Ошибка повторного разбора шапки (продолжаем):")
             print(traceback.format_exc())
 
-    # Локация: сначала из календаря ('Манеж Физра'),
-    # потом со страницы матча
     LOCATION = cal_venue or page_loc
     if mtime:
         START_H, START_M = mtime
@@ -2200,7 +1950,6 @@ def main():
 
     st = load_state()
     if st.get("match_date") != tk:
-        # Ежедневный сброс: статистику и кэш матча сохраняем
         old = {k: st[k] for k in STATS_KEYS if k in st}
         old.update({k: st[k] for k in ("match_url", "match_url_date",
                                        "match_mdate", "match_time",
@@ -2223,19 +1972,15 @@ def main():
         st["match_venue"] = cal_venue
     save_state(st)
 
-    # Синк сезонной статистики: раз в сутки, со страницы заявки
     sync_stats_safe(st, match_url=match_url)
 
     if st.get("final"):
         print("Матч уже закрыт в состоянии — выходим")
         return
 
-    # Окна. Если время матча известно: анонс — с 11:00 (для утренних
-    # матчей — от T-20), состав — с T-20, старт и итог — по шапке.
-    # Если время неизвестно: анонс и состав — с 11:00 до конца дня,
-    # «МАТЧ НАЧАЛСЯ» — по первому событию, итог — не раньше, чем через
-    # 85 минут после первого события (защита от преждевременного
-    # «МАТЧ ЗАВЕРШЁН»).
+    # Окна: при известном времени анонс с 11:00 (утренние — от T-20),
+    # состав с T-20, старт/итог по шапке. Без времени — от 11:00,
+    # старт по первому событию, итог через 85 минут после него.
     end_of_day = now.replace(hour=23, minute=59, second=0,
                              microsecond=0)
     if TIME_STR != "уточняется":
@@ -2271,10 +2016,6 @@ def main():
         send_with_photo(post, announce_photo())
         st["announced"] = tk
         save_state(st)
-    # Напоминание за час: уходит в первый прогон от старта до T-62,5 —
-    # работает даже при редких прогонах планировщика. Если локация ещё
-    # не распозналась — откладываем до следующего прогона; последний
-    # шанс (за 51 минуту и позже) — шлём с пометкой «уточняется».
     if time_known and st.get("hour1") != tk:
         dt_min = (t0 - now).total_seconds() / 60
         if 0 < dt_min <= 62.5 and LOCATION != "уточняется":
@@ -2297,15 +2038,8 @@ def main():
         st["lineup"] = tk
         save_state(st)
 
-    # Живой цикл матч-дня: до окна матча выходим как раньше —
-    # крон вернётся через 10 минут. С момента T-20 (или 11:00 при
-    # неизвестном времени) бот не выходит из прогона: раз в минуту
-    # перечитывает страницы матча и постит новые события. После старта
-    # цикл НЕ закрывается на tend — он ждёт подтверждения финала,
-    # поэтому редкий крон и кэш Jina больше не откладывают итоговый
-    # пост на вечер. Параллельные крон-прогоны стоят в очереди
-    # (concurrency group) и после завершения цикла увидят final=True
-    # и выйдут без дублей.
+    # Живой цикл матч-дня: раз в минуту перечитываем страницы и постим
+    # события. После старта не выходим до подтверждения финала.
     iter_n = 0
     loop_deadline = now + timedelta(minutes=LIVE_LOOP_LIMIT_MIN)
     prev_sig = None
@@ -2316,7 +2050,6 @@ def main():
         print("Живой цикл: итерация,", now.strftime("%H:%M"))
         win_now = win_start <= now < ann_until
 
-        # Состав: перечитываем протокол — списки появляются не сразу
         if win_now and st.get("lineup") != tk:
             nlineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
             if nlineup:
@@ -2327,12 +2060,8 @@ def main():
             st["lineup"] = tk
             save_state(st)
 
-        # Сборка событий: приоритет — живая лента HTML, протокол — фолбэк
         events = build_events(md, html, proto, lineup, t1, t2)
 
-        # «МАТЧ НАЧАЛСЯ»: при известном времени — ровно в старт матча
-        # по шапке (окно t0..tend), даже если событий в протоколе ещё нет.
-        # Если время неизвестно — по первому событию, как раньше.
         start_ok = (t0 <= now < tend) if time_known else bool(events)
         if start_ok and st.get("started") != tk:
             st["started"] = tk
@@ -2341,7 +2070,6 @@ def main():
             save_state(st)
             send(started_post_text(t1, t2))
 
-        # Публикация: постген с фолбэком в единый фолбэк-формат
         post_events(events, st, match_url)
         if events:
             st["score"] = events[-1]["score"]
@@ -2350,15 +2078,8 @@ def main():
         if st.get("final"):
             return
 
-        # Итог: если время известно — после старта+75 минут;
-        # если нет — не раньше, чем через 85 минут после первого события.
-        # Счёт: из событий, а если событий не было или счёт пустой —
-        # фолбэк из шапки страницы (защита от ложного '0:0' на лайве).
-        # Двухитерационное подтверждение: лента ОЛЛФ иногда дозаписывается
-        # с лагом. Первая итерация после конца игрового времени
-        # запоминает счёт-кандидат; финал уходит, когда счёт на следующей
-        # итерации (через минуту) совпал с кандидатом, либо не позднее
-        # чем через 60 минут после первого кандидата.
+        # Итог: старт+75 мин при известном времени, иначе 85 мин после
+        # первого события. Двухитерационное подтверждение счёта.
         if st.get("started"):
             if time_known:
                 final_ok = now > tend
@@ -2404,7 +2125,6 @@ def main():
                         our_team = t1 if OUR_IS_HOME else t2
                         opp_team = t2 if our_team == t1 else t1
                         send(final_post_text(sc, our_team, opp_team))
-                        # Финальный синк: заявка включает сыгранный матч
                         sync_stats_safe(st, force=True,
                                         match_url=match_url)
                         print("Трат ключа Jina за прогон:",
@@ -2415,52 +2135,34 @@ def main():
                 else:
                     print("Финал отложен: счёт не определён — ждём минуту")
 
-        # Страховки цикла: не крутимся вечно
         if now > end_of_day:
             print("День кончился без финала — выходим из живого цикла")
             return
         if st.get("started") and now > loop_deadline:
             print("Живой цикл исчерпал", LIVE_LOOP_LIMIT_MIN,
-                  "минут — финал добьют следующие прогоны"
-                  " (кандидат счёта сохранён в состоянии)")
+                  "минут — финал добьют следующие прогоны")
             return
-        # Вне окна матч-дня выходим только пока матч не начался.
-        # После старта крутимся до подтверждения финала — не зависим
-        # от редких крон-прогонов (фикс отложенного на вечер итога)
         if not win_now and not st.get("started"):
             return
-        # Пауза минуту и перечитываем страницы матча.
-        # Защита от кэша Jina: если протокол и HTML не менялись
-        # три итерации подряд — следующая перечитка с уникальным
-        # nonce мимо кэша (иначе живая лента замирает на старом
-        # снимке страницы, как случилось в матч-дне 20.12)
+        # Пауза минута + перечитка. При застое (3 итерации) — обход
+        # кэша Jina nonce'ом
         time.sleep(LIVE_POLL_SEC)
         iter_n += 1
         bypass_now = force_bypass
         force_bypass = False
-        # Протокол — каждую итерацию: главный источник событий,
-        # лаг поста — до минуты
         nproto = jina(match_url + "?active=protocol", no_cache=bypass_now)
         if nproto:
             proto = nproto
-        # Полный HTML — раз в HTML_REREAD_MIN минут (самая дорогая
-        # страница); при байпасе не откладываем: карточки различаются
-        # только по HTML
         nhtml = ""
         if bypass_now or iter_n % HTML_REREAD_MIN == 0:
             nhtml = jina_full_html(match_url, no_cache=bypass_now)
             if nhtml:
                 html = nhtml
-        # md — раз в MD_REREAD_MIN минут: нужен для шапки и финального
-        # счёта; в финале свежий HTML важнее, поэтому md не спешим
         if bypass_now or iter_n % MD_REREAD_MIN == 0:
             nmd = jina(match_url, must_contain="teams/application",
                        no_cache=bypass_now)
             if nmd:
                 md = nmd
-        # Застой считаем только по протоколу: он перечитывается каждую
-        # итерацию, а HTML и md вне своего графика пустые — включать их
-        # в сигнатуру давало бы ложный «застой» каждые 3-4 минуты
         if nproto:
             sig = hashlib.md5(
                 nproto.encode("utf-8", "ignore")).hexdigest()
@@ -2482,8 +2184,6 @@ def main():
 
 if __name__ == "__main__":
     try:
-        # Реплей — отдельная ветка: он не должен запускать боевой
-        # матч-день по календарю. test_log и prod идут через main().
         if MODE == "test_live":
             replay_full()
         else:
