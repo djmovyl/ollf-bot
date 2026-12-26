@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.60 (26.12.2026)"
+VERSION = "bot-2.61 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -17,7 +17,11 @@ FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
 # Эндпоинты по приоритету: v2 актуален, v1 — запасной (410 у старого)
 FIRECRAWL_APIS = ["https://api.firecrawl.dev/v2/scrape",
                   "https://api.firecrawl.dev/v1/scrape"]
-FIRECRAWL_MAX_PER_RUN = 15  # бюджет платных трат за прогон
+# Бюджет платных трат за прогон. Поднят с 15: бесплатных путей
+# практически нет (заглушки), живой цикл матч-дня ~150 минут при
+# опросе раз в минуту. Настраивается env-переменной.
+FIRECRAWL_MAX_PER_RUN = int(
+    os.environ.get("FIRECRAWL_MAX_PER_RUN", "100"))
 # Фото анонса: файл assets/preview.jpg (приоритет) или секрет
 ANNOUNCE_PHOTO_URL = os.environ.get("ANNOUNCE_PHOTO", "").strip()
 ANNOUNCE_PHOTO_FILE = "assets/preview.jpg"
@@ -56,6 +60,8 @@ _LAST_KEY_TS = {"ts": 0.0}
 _KEY_SPENDS = {"n": 0}
 _FC_SPENDS = {"n": 0}
 _FC_EXHAUSTED = {"flag": False}
+# Реплей сыгранного матча: шапка страницы прошлого матча разрешена
+_ALLOW_PAST_DATES = {"flag": False}
 
 # Служебные константы регулярок: без опасных последовательностей
 BS = chr(92)
@@ -124,7 +130,6 @@ TIME_ONLY = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 VENUE_CTX = re.compile(
     "(Манеж|Стадион|Арена|Спорткомплекс|ФОК)" + S + "+"
     + "[A-ZА-ЯЁA-Za-z0-9][^" + S + "|,;]*")
-VENUE_AFTER_TIME = re.compile(r"\b(\d{1,2}):(\d{2})\s+([^\s|]+)")
 VENUE_STRIP = ".,;:!?()[]|«»\"'*"
 
 OUR_IS_HOME = True
@@ -327,20 +332,51 @@ def direct_fetch(url, html=False):
 
 
 FC_UNWRAP = re.compile(
-    r"\[!\[([^\]]*)\]\([^)]*\)([^]]*)\]\(([^)]+)\)")
+    r"\[?!\[([^\]]*)\]\([^)]*\)\]?\(([^)]+)\)")
+ESC_MD = re.compile(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])")
+DUP_SEQ = re.compile(r"\b(.+?)\s+\1\b")
 
 
 def fc_md_clean(s):
-    """Маркдаун Firecrawl -> вид, на который настроены парсеры:
-    1) вложенные ссылки-картинки [![alt](img)](href) -> [alt](href);
-    2) бэкслэш-эскейпы ('\\-', '\\|') — без чистки даты, счёт и
-    таблицы не распознаются."""
+    """Маркдаун Firecrawl -> вид парсеров (порт из opponent v1.31+).
+    Цикл до стабильности:
+    1) бэкслэш-эскейпы снимаются повторно — Firecrawl экранирует
+       двойными бэкслэшами ('\\\\[' -> '[' за два прохода);
+    2) затем разворачиваются вложенные ссылки-картинки, включая
+       ломаную форму без открывающей скобки внешней ссылки:
+       '[![A](u)](v)' и '![A](u)](v)' -> '[A](v)'.
+    Идемпотентно: повторный вызов ничего не меняет."""
     if not s:
         return s
-    s = FC_UNWRAP.sub(lambda m: "[" + (m.group(1) + m.group(2)).strip()
-                      + "](" + m.group(3) + ")", s)
-    return re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
-                  r"\1", s)
+    for _ in range(6):
+        new = re.sub(r"\\\s*\n", "\n", s)
+        new = ESC_MD.sub(r"\1", new)
+        new = FC_UNWRAP.sub(
+            lambda m: "[" + m.group(1).strip() + "](" + m.group(2) + ")",
+            new)
+        if new == s:
+            break
+        s = new
+    return s
+
+
+def _clean_name(nm):
+    """Имя команды: бэкслэши/скобки в пробелы, схлопывание пробелов
+    и повторяющихся последовательностей ('Банк ДОМ.РФ Банк ДОМ.РФ
+    Казань' -> 'Банк ДОМ.РФ Казань'), затем срез хвостового дубля
+    ('Волна Казань Волна' -> 'Волна Казань')."""
+    s = nm.replace("\\", " ")
+    s = re.sub(r"[!\[\]\(\)]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(3):
+        new = DUP_SEQ.sub(r"\1", s)
+        if new == s:
+            break
+        s = new
+    w = s.split()
+    if len(w) > 2 and w[-1].lower() == w[0].lower():
+        s = " ".join(w[:-1])
+    return s
 
 
 def firecrawl_scrape(url, fmt, timeout=60):
@@ -783,12 +819,19 @@ def find_location(texts, date_positions, quiet=False):
 
 def extract_match_info(md, html, t1, t2, quiet=False):
     """Дата/время/локация со страницы матча. Шапка без имени наших
-    команд не считается (защита от чужих шапок)."""
+    команд не считается (защита от чужих шапок). Даты в шапке могут
+    быть прошлых матчей (виджеты) — берём только НЕ прошедшие:
+    тот же или более поздний месяц/день текущего года (без переноса
+    года — иначе '22 ноября' с заглушкой года выглядела будущей).
+    Если непрошедших нет — берём ближайшую будущую с переносом года
+    (случай матчей в январе при декабрьском прогоне). Реплей
+    (_ALLOW_PAST_DATES) разрешает любые даты."""
     texts = [md]
     if html:
         texts.append(strip_tags(html))
     cands = []
     date_positions = []
+    today = datetime.now(MSK).date()
     for text in texts:
         positions = []
         if text:
@@ -803,27 +846,40 @@ def extract_match_info(md, html, t1, t2, quiet=False):
                       MONTHS_RU.index(m.group(2).lower()) + 1,
                       int(m.group(1)))
                 ct = (int(m.group(3)), int(m.group(4)))
-                if score:
-                    cands.append((score, -m.start(), cd, ct))
+                cands.append((score, -m.start(), cd, ct))
+                if score or not quiet:
                     print("Кандидат даты:", m.group(0), "| очки:", score)
-                else:
-                    print("Кандидат даты (очки 0):", m.group(0),
-                          "| окно:", win[:150].replace("\n", " "))
         date_positions.append(positions)
-    cands = [c for c in cands if c[0] > 0]
     if not cands:
         if not quiet:
             print("Шапок с нашими командами рядом не найдено")
         return None, None, find_location(texts, date_positions, quiet)
-    best = max(cands, key=lambda c: (c[0], c[1]))
+    if _ALLOW_PAST_DATES["flag"]:
+        good = cands
+    else:
+        good = [c for c in cands
+                if (c[2][1], c[2][2]) >= (today.month, today.day)]
+        if not good:
+            bumped = [(c[0], c[1],
+                       (today.year + 1, c[2][1], c[2][2]), c[3])
+                      for c in cands]
+            good = sorted(bumped, key=lambda c: c[2])[:1]
+            if good:
+                print("Все шапки в прошлом — берём ближайшую будущую "
+                      "с переносом года:", good[0][2])
+    if not good:
+        return None, None, find_location(texts, date_positions, quiet)
+    best = max(good, key=lambda c: (c[0], c[1]))
     if not quiet:
         print("Выбранная шапка:", best[2], best[3])
     return best[2], best[3], find_location(texts, date_positions, quiet)
 
 
 def page_datetime(md, html, t1, t2):
-    """Числовой фолбэк: '22.11.2026' и рядом '18:00'."""
+    """Числовой фолбэк: '22.11.2026' и рядом '18:00'. Прошедшие
+    даты текущего года не подставляются — это виджеты старых матчей."""
     texts = [md] + ([strip_tags(html)] if html else [])
+    today = datetime.now(MSK).date()
     for text in texts:
         if not text:
             continue
@@ -837,9 +893,15 @@ def page_datetime(md, html, t1, t2):
                 continue
             d, mo = int(m.group(1)), int(m.group(2))
             y = int(m.group(3)) if m.group(3) else datetime.now(MSK).year
+            cd = (y, mo, d)
+            if not _ALLOW_PAST_DATES["flag"]:
+                if cd < (today.year, today.month, today.day):
+                    continue
+                if y == today.year and (mo, d) < (today.month, today.day):
+                    continue
             print("Числовой кандидат на странице:",
                   m.group(0), tm.group(0))
-            return (y, mo, d), (int(tm.group(1)), int(tm.group(2)))
+            return cd, (int(tm.group(1)), int(tm.group(2)))
     return None, None
 
 
@@ -859,12 +921,13 @@ def parse_teams(md):
     """Имена команд со страницы матча. Маркер 'События матча' в
     Firecrawl-маркдауне не находится, поэтому зону не режем, а
     опираемся на наш team_id: наша команда — по OUR_TEAM_ID,
-    соперник — вторая команда в той же строке с ссылкой на матч.
-    Без этой правки Firecrawl-страница отдавала чужие команды
-    из боковых блоков (в пост улетал «Молодость» вместо соперника)."""
+    соперник — вторая команда в той же строке с ссылкой на матч
+    либо в окне ±4 строк (ломаные ссылки Firecrawl разрывают
+    строку). Без этого Firecrawl-страница отдавала чужие команды
+    из боковых блоков."""
     pairs = []
     for m in TEAM_LINK.finditer(md):
-        nm = m.group(1).strip()
+        nm = _clean_name(m.group(1))
         if _team_name_ok(nm) and (nm, m.group(2)) not in pairs:
             pairs.append((nm, m.group(2)))
     if not pairs:
@@ -872,10 +935,18 @@ def parse_teams(md):
     ours = [p for p in pairs if p[1] == str(OUR_TEAM_ID)]
     if ours:
         our_name, our_id = ours[0]
-        for line in md.splitlines():
+        lines = md.splitlines()
+        for line in lines:
             if our_name in line and "ollf.ru/match/" in line:
                 for nm, tid in pairs:
                     if tid != our_id and nm in line:
+                        return our_name, nm
+        for i, line in enumerate(lines):
+            if "ollf.ru/match/" not in line:
+                continue
+            for wline in lines[max(0, i - 4): i + 5]:
+                for nm, tid in pairs:
+                    if tid != our_id and nm in wline:
                         return our_name, nm
         for nm, tid in pairs:
             if tid != our_id:
@@ -889,7 +960,7 @@ def parse_team_ids(md):
     """Имя команды -> team_id из ссылок заявки (для live-событий)."""
     ids = {}
     for m in TEAM_LINK.finditer(md):
-        name = m.group(1).strip()
+        name = _clean_name(m.group(1))
         if _team_name_ok(name) and name not in ids:
             ids[name] = int(m.group(2))
     return ids
@@ -917,7 +988,7 @@ def parse_lineups(md):
             break
         m = PAT_TEAM.search(line)
         if m:
-            cur = m.group(1).strip()
+            cur = _clean_name(m.group(1))
             sections.append((cur, []))
             continue
         pm = PAT_P.search(line)
@@ -1463,25 +1534,13 @@ def line_date(s, today):
     return None
 
 
-def venue_from_context(ctx, dctx):
-    """Площадка: приоритет — токен сразу после времени в строке."""
-    mtm = VENUE_AFTER_TIME.search(ctx)
-    if mtm:
-        tok = mtm.group(3).strip(VENUE_STRIP)
-        if (tok and tok.isalpha() and not tok.isdigit()
-                and tok.lower() not in CITY_WORDS):
-            return tok
-    vm = VENUE_CTX.search(dctx)
-    if vm:
-        return vm.group(0).strip()
-    return None
-
-
 def find_our_match(cal_md, today):
-    """Наш матч в календаре: время/площадка — в соседних ячейках,
-    дата — в ближайшем заголовке выше. Приоритет: сегодня, затем
-    ближайший будущий. Матч без даты больше не подставляется как
-    «сегодняшний»."""
+    """Наш матч в календаре (формат Firecrawl): дата до 40 строк
+    вверх и до 15 вниз (заголовки туров разнесены), время и площадка
+    в окне 20 вверх/5 вниз. Площадка: короткая строка без цифр и
+    скобок; строки-тексты разорванных ссылок отбрасываются.
+    Приоритет: сегодня, затем ближайший будущий, затем ближайший
+    будущий без распознанной даты."""
     cands = []
     lines = cal_md.splitlines()
     for i, raw in enumerate(lines):
@@ -1491,27 +1550,56 @@ def find_our_match(cal_md, today):
         m = re.search(r"match/(\d+)", s)
         if not m:
             continue
-        near = [x.strip() for x in lines[max(0, i - 2): i + 3]
-                if x.strip()]
-        wide = [x.strip() for x in lines[max(0, i - 4): i + 5]
-                if x.strip()]
-        ctx = " | ".join(near)
-        dctx = " | ".join(wide)
+        lo, hi = max(0, i - 20), min(len(lines), i + 5)
+        nb = [(j, lines[j].strip()) for j in range(lo, hi)
+              if lines[j].strip()]
+        ctx = " | ".join(x for _, x in nb)
         tm = re.search(r"\b(\d{1,2}):(\d{2})\b", ctx)
         date = None
-        for j in range(i, max(-1, i - 30), -1):
+        for j in range(i, max(-1, i - 40), -1):
             date = line_date(lines[j].strip(), today)
             if date:
                 break
-        print("Кандидат календаря:", s[:120], "| дата:", date,
+        if date is None:
+            for j in range(i + 1, min(len(lines), i + 16)):
+                date = line_date(lines[j].strip(), today)
+                if date:
+                    break
+        # Площадка: короткая строка без цифр/скобок; отбрасываем
+        # строки-тексты разорванных ссылок (след. строка с '](')
+        s_words = set(re.findall(r"[а-яёa-z0-9.]{3,}", s.lower()))
+        venue = None
+        for k, (j, x) in enumerate(nb):
+            if j == i or x == s:
+                continue
+            if "[" in x or "(" in x or re.search(r"\d", x):
+                continue
+            if len(x.split()) > 3:
+                continue
+            low = x.lower()
+            if low.startswith("-") or "не задано" in low:
+                continue
+            if low in CITY_WORDS or low in WEEKDAYS_RU \
+                    or low in MONTHS_RU:
+                continue
+            nxt = nb[k + 1][1] if k + 1 < len(nb) else ""
+            if "](" in nxt:
+                continue
+            toks = re.findall(r"[а-яёa-z0-9.]{3,}", low)
+            if any(t in s_words for t in toks):
+                continue
+            if any(w in ("лого", "команды") for w in low.split()):
+                continue
+            venue = x
+            break
+        print("Кандидат календаря:", s[:80], "| дата:", date,
               "| время:", tm.group(0) if tm else None,
-              "| будущий:", "- : -" in ctx)
+              "| площадка:", venue, "| будущий:", "- : -" in ctx)
         cands.append({"url": "https://ollf.ru/match/" + m.group(1),
-                      "line": s, "context": ctx,
-                      "date": date,
+                      "line": s, "date": date,
                       "time": (int(tm.group(1)), int(tm.group(2)))
                               if tm else None,
-                      "venue": venue_from_context(ctx, dctx),
+                      "venue": venue,
                       "upcoming": "- : -" in ctx})
     if not cands:
         return "", None, None, None
@@ -1520,7 +1608,8 @@ def find_our_match(cal_md, today):
     if today_pool:
         pick = ([c for c in today_pool if c["upcoming"]] or today_pool)[0]
     else:
-        future = sorted([c for c in cands if c["date"] and c["date"] > tk],
+        future = sorted([c for c in cands
+                         if c["date"] and c["date"] > tk],
                         key=lambda c: c["date"])
         if not future:
             upcoming_nodate = [c for c in cands if c["upcoming"]]
@@ -1532,9 +1621,8 @@ def find_our_match(cal_md, today):
         else:
             pick = future[0]
     print("Строка календаря:", pick["line"][:300])
-    print("Контекст строки:", pick["context"][:400])
-    print("Дата из календаря:", pick["date"],
-          "| время:", pick["time"], "| площадка:", pick["venue"])
+    print("Дата из календаря:", pick["date"], "| время:",
+          pick["time"], "| площадка:", pick["venue"])
     return (pick["url"], pick["date"], pick["time"], pick["venue"])
 
 
@@ -1657,7 +1745,10 @@ def load_page_bundle(match_url):
 
 def replay_full():
     """Реплей полного матч-дня на сыгранном матче: все посты боевого
-    режима в боевом порядке, только в лог."""
+    режима в боевом порядке, только в лог. Шапки с прошлыми датами
+    разрешены (_ALLOW_PAST_DATES) — матч-день реплеится на своей
+    настоящей дате."""
+    _ALLOW_PAST_DATES["flag"] = True
     b = load_page_bundle(MATCH_URL)
     if not b:
         return
