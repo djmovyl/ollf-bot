@@ -57,8 +57,13 @@ jobs:
           CHANNEL_3: ${{ secrets.CHANNEL_3 }}
           TG_API_URL: ${{ secrets.TG_API_URL }}
           TG_PROXY_SECRET: ${{ secrets.TG_PROXY_SECRET }}
-          JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          # JINA_API_KEY убран: ключ отвечал 402 (кредиты кончились),
+          # ступень с ключом в bot.py отключается сама при пустом секрете.
+          # Заведёте новый аккаунт Jina — верните строку
           FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+          # Фото анонса «Соперник недели» не используется — пост только
+          # текстом. Если захотите фото и здесь, добавьте
+          # ANNOUNCE_PHOTO: ${{ secrets.ANNOUNCE_PHOTO }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
 
       - name: Save opponent state
