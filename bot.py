@@ -412,6 +412,36 @@ def _merge_broken_links(md):
     return "\n".join(out)
 
 
+def _merge_entry_lines(md):
+    """Склейка записи игрока Firecrawl в одну строку (v2.65b):
+    строка номера ('- 16') + незакрытая ссылка ('[![Фото](img)') +
+    строки имени и пометки ('Орлов Сергей', 'ВР') — до закрытия
+    ссылки по счёту скобок. Результат: '- 16 [![Фото](img) Орлов
+    Сергей ВР](url)' — под PAT_P с OPT_IMG."""
+    if not md:
+        return md
+    out = []
+    lines = md.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        s = lines[i]
+        if re.fullmatch(r"[-*]?\s*\d{1,2}\s*", s.strip()):
+            merged = s.strip()
+            j = i + 1
+            while j < n:
+                merged += " " + lines[j].strip()
+                if merged.count("[") <= merged.count("]"):
+                    break
+                j += 1
+            out.append(merged)
+            i = j + 1
+            continue
+        out.append(s)
+        i += 1
+    return "\n".join(out)
+
+
 def _clean_name(nm):
     """Имя команды: бэкслэши/скобки в пробелы, схлопывание пробелов
     и повторяющихся последовательностей ('Банк ДОМ.РФ Банк ДОМ.РФ
@@ -1098,7 +1128,10 @@ def our_lineup(md, proto, our_name=None):
         text2 = fc_fix_md(text)
         secs = parse_lineups(text2)
         if not secs:
-            secs = parse_lineups(_merge_broken_links(text2))
+            secs = parse_lineups(_merge_entry_lines(text2))
+        if not secs:
+            secs = parse_lineups(
+                _merge_entry_lines(_merge_broken_links(text2)))
         if not secs:
             continue
         print("Составы из", label, ":", [s[0] for s in secs][:8], "...")

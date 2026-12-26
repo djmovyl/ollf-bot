@@ -23,7 +23,7 @@ v1.4 (27.12.2026): разбор заявки Firecrawl — разорванны�
 склеиваются, пометки (К)/ВР вычищаются, строка игрока собирается
 из имени, даты и чисел, которые Firecrawl кладёт на разные строки.
 
-v1.5 (27.12.2026): три правки по итогам реплея 5905532.
+v1.6 (27.12.2026): три правки по итогам реплея 5905532.
 1) Ссылки-картинки вычищаются ДО свёртки ссылок — иначе слово
    «Фото» из '![Фото игрока](…)' попадало в имя игрока
    ('Фото Адель' вместо 'Антонов Антон').
@@ -294,6 +294,8 @@ def _clean_marks(raw):
     'Капитан', маркер списка."""
     raw = re.sub(r"\(\s*К\s*\)", " ", raw)
     raw = re.sub(r"\bВР\b", " ", raw)
+    raw = re.sub(r"\bФото\b\s*игрок\S*", " ", raw)
+    raw = re.sub(r"^\s*Фото\b", " ", raw)
     raw = raw.replace("Капитан", " ")
     raw = raw.replace("*", " ")
     raw = re.sub(r"^\s*[-*]\s*", " ", raw)
@@ -384,7 +386,9 @@ def parse_squad_stats(text):
         dm = DATE_RE.search(raw)
         if not dm:
             continue
-        words = [w for w in raw[:dm.start()].split() if NAMEW.fullmatch(w)]
+        words = [w for w in raw[:dm.start()].split()
+                 if NAMEW.fullmatch(w)
+                 and w != "Фото"]
         if len(words) < 2:
             continue
         w1, w2 = words[-2], words[-1]
