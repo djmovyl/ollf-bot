@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.63 (27.12.2026)"
+VERSION = "bot-2.64 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -75,8 +75,9 @@ IMG_MD = re.compile(
     "!" + LB + "[^" + RB + "]*" + RB + LP + "[^" + RP + "]*" + RP)
 PAT_LINK = re.compile(
     LB + "([^" + RB + "]*)" + RB + LP + "[^" + RP + "]*" + RP)
+# v2.64: маркер пункта списка [-*] — Firecrawl использует '- '
 PAT_P = re.compile(
-    r"\*\s+(\d{1,2})\s+" + LB + r"\s*"
+    r"[-*]\s+(\d{1,2})\s+" + LB + r"\s*"
     + "(" + NAME + r")\s+(" + NAME + r")"
     + r"([^" + RB + "]*)" + RB + LP
     + r"\s*https://ollf\.ru/player/", re.I)
@@ -347,6 +348,10 @@ FC_UNWRAP = re.compile(
     r"\[?!\[([^\]]*)\]\([^)]*\)\]?\(([^)]+)\)")
 ESC_MD = re.compile(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])")
 DUP_SEQ = re.compile(r"\b(.+?)\s+\1\b")
+# v2.64: ссылка, разорванная Firecrawl по строкам:
+# '[Имя\n[](url)' -> '[Имя](url)'
+BROKEN_LINK = re.compile(
+    r"\[([^\[\]!][^\[\]]*)\n\s*\[\]\(([^)]+)\)")
 
 
 def fc_md_clean(s):
@@ -370,6 +375,38 @@ def fc_md_clean(s):
             break
         s = new
     return s
+
+
+def fc_fix_md(md):
+    """Склейка ссылок, разорванных Firecrawl по строкам:
+    '[FC ITPROVIDER
+    [](url)' -> '[FC ITPROVIDER](url)'."""
+    if not md:
+        return md
+    return BROKEN_LINK.sub(
+        lambda m: "[" + m.group(1).strip() + "](" + m.group(2) + ")", md)
+
+
+def _merge_broken_links(md):
+    """Склейка строк внутри незакрытой ссылки ('- 16
+    [![Фото](img)' + 'Имя' + 'ВР](url)') — записи протокола
+    Firecrawl разорваны. Строки добавляются к буферу, пока счёт '['
+    не сравняется со счётом ']'. Переводы строк внутри буфера
+    сохраняются."""
+    if not md:
+        return md
+    out = []
+    buf = ""
+    for ln in md.splitlines():
+        s = (buf + "\n" + ln) if buf else ln
+        if s.count("[") > s.count("]"):
+            buf = s
+            continue
+        out.append(s)
+        buf = ""
+    if buf:
+        out.append(buf)
+    return "\n".join(out)
 
 
 def _clean_name(nm):
@@ -912,11 +949,14 @@ def page_datetime(md, html, t1, t2):
             return cd, (int(tm.group(1)), int(tm.group(2)))
     return None, None
 
+# ---- ЧАСТЬ 1 КОНЕЦ ---- (продолжение: parse_teams, хозяин/гость,
+# ---- ЧАСТЬ 2 НАЧАЛО ----
 
 # Ссылка заявки: имя + team_id (для парсинга команд и их id)
 TEAM_LINK = re.compile(
     r"\[([^\]!]+?)\]\(https://ollf\.ru/tournament/\d+/"
     r"teams/application\?team_id=(\d+)")
+
 
 def _team_name_ok(nm):
     low = nm.lower()
@@ -926,10 +966,14 @@ def _team_name_ok(nm):
 
 
 def parse_teams(md):
-    """Имена команд со страницы матча. Наша команда — по OUR_TEAM_ID,
-    соперник — вторая команда в той же строке с ссылкой на матч
-    либо в окне ±4 строк. Без этого страница отдаёт чужие команды
-    из боковых блоков."""
+    """Имена команд со страницы матча (v2.64, семантика изменена):
+    ВСЕГДА возвращает (НАША_КОМАНДА, СОПЕРНИК) — независимо от того,
+    кто хозяин. Наша команда определяется по OUR_TEAM_ID, соперник —
+    по паре в строке со ссылкой на матч либо в окне ±4 строк.
+    Порядок хозяин/гость хранится отдельно в OUR_IS_HOME.
+    Без team_id-подсказки Firecrawl отдавал чужие команды из боковых
+    блоков ('Молодость' вместо соперника)."""
+    md = fc_fix_md(md or "")
     pairs = []
     for m in TEAM_LINK.finditer(md):
         nm = _clean_name(m.group(1))
@@ -963,6 +1007,7 @@ def parse_teams(md):
 
 def parse_team_ids(md):
     """Имя команды -> team_id из ссылок заявки (для live-событий)."""
+    md = fc_fix_md(md or "")
     ids = {}
     for m in TEAM_LINK.finditer(md):
         name = _clean_name(m.group(1))
@@ -974,9 +1019,11 @@ def parse_team_ids(md):
 def detect_home_away(md, html, our_name):
     """Хозяин ли наша команда: в шапке страницы счёт стоит между
     именами команд, первым идёт хозяин. Если наша команда по счёту
-    СПРАВА — мы гости. Счёт 0:0 и ' - : - ' (без цифр) не матчатся —
-    тогда возвращаем None (решит календарь или фолбэк)."""
-    texts = [md] + ([html_text(html)] if html else [])
+    СПРАВА — мы гости. Работает и по маркдауну, и по HTML. Счёт
+    ' - : - ' (без цифр) не матчатся — тогда вернём None (решит
+    календарь)."""
+    texts = [fc_fix_md(md or "")] + \
+        ([html_text(html)] if html else [])
     for text in texts:
         if not text:
             continue
@@ -991,7 +1038,7 @@ def detect_home_away(md, html, our_name):
             if p_our < 0:
                 continue
             home = p_our < (m.start() - lo)
-            print("Хозяин/гость из шапки:", our_name,
+            print("Хозяин/гость из шапки:", disp_name(our_name),
                   "->", "хозяева" if home else "гости")
             return home
     return None
@@ -1036,10 +1083,19 @@ def parse_lineups(md):
 
 
 def our_lineup(md, proto, our_name=None):
+    """Состав нашей команды (v2.64): Firecrawl разрывает записи
+    игроков на 4-5 строк ('- 16' / '[![Фото](img)' / 'Орлов Сергей' /
+    'ВР](url)') — перед разбором ссылки склеиваются двумя проходами:
+    сначала разорванные '[Имя
+[](url)', затем строки внутри
+    незакрытой ссылки."""
     for label, text in (("protocol", proto), ("main", md)):
         if not text:
             continue
-        secs = parse_lineups(text)
+        text2 = fc_fix_md(text)
+        secs = parse_lineups(text2)
+        if not secs:
+            secs = parse_lineups(_merge_broken_links(text2))
         if not secs:
             continue
         print("Составы из", label, ":", [s[0] for s in secs][:8], "...")
@@ -1079,8 +1135,10 @@ def send_lineup(players):
 
 
 def md_events(md):
+    """События в строчном формате (Jina, worker-HTML): минута, игроки
+    и счёт в одной строке."""
     out, score = [], [0, 0]
-    for raw in md.splitlines():
+    for raw in (md or "").splitlines():
         s = raw.strip()
         # События идут списком и таблицей — снимаем ячейки
         if "|" in s:
@@ -1124,22 +1182,123 @@ def md_events(md):
             et = "card"
         else:
             et = "unknown"
-            print("НЕОПОЗНАННОЕ СОБЫТИЕ (для отладки):", s[:500])
         out.append({"et": et, "minute": minute, "tstr": tstr,
                     "players": players, "score": score[:],
                     "scoring": scoring})
     return out
 
 
+# Строка минуты Firecrawl-вкладки событий: '20'', '- 22'', '2' 05''
+FC_MIN = re.compile(r"^(?:-\s*)?(\d{1,3})'(?:\s*(\d{1,2})\s*['\"]{1,2})?"
+                    r"\s*$")
+
+
+def _fc_event(minute, players, score, prev_score):
+    """Событие из вертикального формата вкладки событий."""
+    scoring = None
+    if score:
+        nh, na = score
+        if nh > prev_score[0]:
+            scoring = "home"
+        elif na > prev_score[1]:
+            scoring = "away"
+        et = "goal" if scoring else "unknown"
+    else:
+        et = "yellow" if len(players) == 1 else "unknown"
+    return {"et": et, "minute": minute, "tstr": str(minute) + "'",
+            "players": list(players),
+            "score": list(score) if score else None,
+            "scoring": scoring}
+
+
+def md_events_fc(md):
+    """v2.64: парсер событий Firecrawl-формата (?active=events):
+    минута отдельной строкой ('22'' или '- 24''), ниже имена игроков
+    ссылками и счёт. Событие эмитится при появлении счёта после имён
+    либо при новом имени, если счёт уже известен. Тайм-маркеры
+    ('первый тайм', 'голы в первом тайме') и строки без имён
+    пропускаются."""
+    if not md:
+        return []
+    zone = md
+    idx = md.find("События матча")
+    if idx > 0:
+        zone = md[idx:]
+    zone = _merge_broken_links(fc_fix_md(zone))
+    out = []
+    cur_min = None
+    players = []
+    score = None
+    prev_score = [0, 0]
+
+    def emit(minute, plist, sc):
+        nonlocal prev_score
+        if not plist:
+            return
+        out.append(_fc_event(minute, plist, sc, prev_score))
+        if sc:
+            prev_score = list(sc)
+
+    for raw in zone.splitlines():
+        s = IMG_MD.sub(" ", raw).strip()
+        if not s:
+            continue
+        low = s.lower()
+        if "тайм" in low or low in ("голы в первом тайме",
+                                    "голы во втором тайме"):
+            continue
+        m = FC_MIN.match(s)
+        if m:
+            sec = int(m.group(2)) if m.group(2) else 0
+            minute = int(m.group(1)) + (1 if sec > 0 else 0)
+            if cur_min is not None and minute != cur_min and players \
+                    and score:
+                emit(cur_min, players, score)
+                players = []
+                score = None
+            cur_min = minute
+            continue
+        if cur_min is None:
+            continue
+        names = [c.strip() for c in find_brackets(s)
+                 if NAME_RE.fullmatch(c.strip())]
+        if names:
+            for n in names:
+                if n not in players:
+                    players.append(n)
+            if score:
+                emit(cur_min, players, score)
+                players = []
+                score = None
+            continue
+        sm = re.search(r"\b(\d{1,2})\s*:\s*(\d{1,2})\b", s)
+        if sm and not names:
+            sc = [int(sm.group(1)), int(sm.group(2))]
+            if players:
+                emit(cur_min, players, sc)
+                players = []
+                score = None
+            else:
+                score = sc
+    if players and score:
+        emit(cur_min, players, score)
+    return out
+
+
 def merge_events(md, proto, ev_md=None):
-    """События из маркдауна страницы, вкладки событий и протокола."""
+    """События (v2.64): строчный формат Jina, вертикальный формат
+    Firecrawl (вкладка событий и протокол), склейка разорванных
+    ссылок перед разбором протокола."""
     evs = []
     seen = set()
     sources = [md_events(md)]
     if ev_md:
-        sources.append(md_events(ev_md))
+        sources.append(md_events_fc(ev_md))
     if proto:
-        sources.append(md_events(proto))
+        p_evs = md_events(fc_fix_md(proto))
+        if not p_evs:
+            p_evs = md_events_fc(_merge_broken_links(fc_fix_md(proto)))
+        sources.append(p_evs)
     for src in sources:
         for e in src:
             if e["et"] in ("unknown", "subst"):
@@ -1154,7 +1313,8 @@ def merge_events(md, proto, ev_md=None):
     if not evs and not _DEBUG_DUMPED["events"]:
         _DEBUG_DUMPED["events"] = True
         src = ev_md or proto or md or ""
-        print("---- СЫРЫЕ СТРОКИ СОБЫТИЙ (первый источник, 60 строк) ----")
+        print("---- СЫРЫЕ СТРОКИ СОБЫТИЙ (первый источник, 60 строк) "
+              "----")
         idx = src.find("События")
         zone = src[max(0, idx - 200): idx + 3000] \
             if idx >= 0 else src[:3000]
@@ -1292,8 +1452,9 @@ def classify_card(html, tstr, player):
 
 
 def final_score_from_page(md, t1=None, t2=None):
-    """Фолбэк итогового счёта из шапки страницы. Принимаются '1 : 1'
-    и '1 - 1'; счёт только между именами обеих команд; >15 отсекаем
+    """Фолбэк итогового счёта из шапки страницы. Счёт считается
+    [хозяин, гость]; t1 — ВСЕГДА наша команда (v2.64). Нормализация
+    'наши первыми' — забота вызывающего (OUR_IS_HOME). >15 отсекаем
     (защита от времени '20:00')."""
     if not md:
         return None
@@ -1309,13 +1470,9 @@ def final_score_from_page(md, t1=None, t2=None):
             p1 = find_name_pos(win, t1)
             p2 = find_name_pos(win, t2)
             if p1 < 0 or p2 < 0:
-                print("Кандидат счёта отклонён (нет полного имени "
-                      "команды рядом):", a, "-", b)
                 continue
             s_pos = m.start() - lo
             if not ((p1 < s_pos < p2) or (p2 < s_pos < p1)):
-                print("Кандидат счёта отклонён (имена не по разные "
-                      "стороны счёта):", a, "-", b)
                 continue
         print("Счёт из шапки страницы:", a, "-", b)
         return [a, b]
@@ -1381,6 +1538,9 @@ def render_post(ev):
 
 
 def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None):
+    """Сборка событий (v2.64): t1 — ВСЕГДА наша команда, t2 — соперник.
+    Счёт страницы [хозяин, гость] нормализуется к [наши, соперник]
+    через OUR_IS_HOME."""
     our_names = set(n for _, n, _ in lineup) if lineup else set()
     if not our_names:
         print("ВНИМАНИЕ: состав пуст — «наши/соперник» по team_id бейджа")
@@ -1390,17 +1550,21 @@ def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None):
         if OUR_KEY in name.upper():
             our_tid = tid
     if our_tid is None:
-        our_name = t1 if OUR_IS_HOME else t2
-        our_tid = team_ids.get(our_name) if our_name else None
+        our_tid = team_ids.get(t1) if t1 else None
     if our_tid is None:
         our_tid = OUR_TEAM_ID
         print("team_id нашей команды не найден на странице — "
               "фолбэк:", our_tid)
     else:
         print("team_id нашей команды:", our_tid)
-    id1 = team_ids.get(t1) if t1 else None
-    id2 = team_ids.get(t2) if t2 else None
+    id_our = our_tid
+    id_opp = team_ids.get(t2) if t2 else None
     page_score = html_score(html, t1, t2) if (html and t1 and t2) else None
+    # Счёт страницы в порядке [наши, соперник]
+    norm_score = None
+    if page_score:
+        norm_score = list(page_score) if OUR_IS_HOME \
+            else [page_score[1], page_score[0]]
     live_evs = live_events(html)
     if live_evs:
         print("Лайв-события из HTML:", len(live_evs))
@@ -1434,25 +1598,28 @@ def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None):
             ev["ours"] = any(p in our_names for p in e["players"])
         cand = score[:]
         if ev["et"] in ("goal", "autogoal"):
-            if "team_id" in e and e.get("team_id") is not None \
-                    and (id1 is not None or id2 is not None):
-                if e["team_id"] == id1:
+            tid = e.get("team_id")
+            if tid is not None and (id_our is not None
+                                    or id_opp is not None):
+                if tid == id_our:
                     cand[0] += 1
-                elif e["team_id"] == id2:
+                elif tid == id_opp:
                     cand[1] += 1
             elif ev["ours"]:
-                cand[0 if OUR_IS_HOME else 1] += 1
+                cand[0] += 1
             else:
-                cand[1 if OUR_IS_HOME else 0] += 1
+                cand[1] += 1
         key = (e["minute"], ev["et"], player, tuple(cand))
         if key in seen:
             continue
         seen.add(key)
         score[:] = cand
         if e.get("score") and e["score"] != [0, 0]:
-            ev["score"] = list(e["score"])
+            raw = list(e["score"])
+            # вертикальный счёт страницы [хозяин, гость] — нормализуем
+            ev["score"] = raw if OUR_IS_HOME else [raw[1], raw[0]]
         else:
-            ev["score"] = page_score[:] if page_score else cand[:]
+            ev["score"] = norm_score[:] if norm_score else cand[:]
         events.append(ev)
     events.sort(key=lambda e: e["minute"])
     return events
@@ -1571,6 +1738,9 @@ def line_date(s, today):
                 int(dm.group(1)))
     return None
 
+# ---- ЧАСТЬ 2 КОНЕЦ ---- (продолжение: календарь find_our_match,
+# ---- ЧАСТЬ 3 НАЧАЛО ----
+
 
 def find_our_match(cal_md, today, prefer_url=None):
     """Наш матч в календаре (оба формата — Firecrawl и worker): дата
@@ -1647,6 +1817,9 @@ def find_our_match(cal_md, today, prefer_url=None):
                 if low in CITY_WORDS or low in WEEKDAYS_RU \
                         or low in MONTHS_RU:
                     continue
+                if low.strip() in VENUE_ALONE:
+                    venue = x
+                    break
                 nxt = nb[k + 1][1] if k + 1 < len(nb) else ""
                 if "](" in nxt:
                     continue
@@ -1655,8 +1828,6 @@ def find_our_match(cal_md, today, prefer_url=None):
                     continue
                 if any(w in ("лого", "команды") for w in low.split()):
                     continue
-                if any(x.strip().lower() in VENUE_ALONE for w in [x]):
-                    pass
                 venue = x
                 break
         # Хозяин/гость: наша ссылка ДО якоря матча — мы дома
@@ -1664,18 +1835,18 @@ def find_our_match(cal_md, today, prefer_url=None):
         pos_our = s.upper().find(OUR_KEY)
         is_home = (pos_our < anchor) if (pos_our >= 0 and anchor >= 0) \
             else None
+        ctx = " | ".join(x for _, x in nb)
         print("Кандидат календаря:", s[:80], "| дата:", date,
-              "| время:", tm.group(0) if tm else None,
+              "| время:", tm if tm else None,
               "| площадка:", venue,
               "| наши дома:", is_home,
-              "| будущий:", "- : -" in ctx_str(nb))
+              "| будущий:", "- : -" in ctx)
         if date_src:
             print("  дата из строки:", date_src)
         cands.append({"url": "https://ollf.ru/match/" + m.group(1),
                       "line": s, "date": date,
                       "time": tm, "venue": venue, "is_home": is_home,
-                      "upcoming": "- : -" in " | ".join(
-                          x for _, x in nb)})
+                      "upcoming": "- : -" in ctx})
     if not cands:
         return "", None, None, None, None
     pick = None
@@ -1712,10 +1883,6 @@ def find_our_match(cal_md, today, prefer_url=None):
             pick["is_home"])
 
 
-def ctx_str(nb):
-    return " | ".join(x for _, x in nb)
-
-
 def announcement(opponent, mdate, time_str, loc, standings_text=""):
     ds = "уточняется"
     if mdate:
@@ -1744,9 +1911,10 @@ def hour_reminder(time_str, loc):
             "⏱ Начало в <b>" + time_str + "</b> (МСК)\n\n" + loc_line)
 
 
-def final_post_text(sc, our_team, opp_team):
-    """«МАТЧ ЗАВЕРШЁН»: счёт нормализуется (наши голы первыми)."""
-    our, opp = (sc[0], sc[1]) if OUR_IS_HOME else (sc[1], sc[0])
+def final_post_text(sc_ours_opp, our_team, opp_team):
+    """«МАТЧ ЗАВЕРШЁН» (v2.64): счёт приходит УЖЕ нормализованным
+    [наши, соперник] — здесь только оформление."""
+    our, opp = sc_ours_opp[0], sc_ours_opp[1]
     our_t, opp_t = disp_name(our_team), disp_name(opp_team)
     if our > opp:
         emj = "🎉"
@@ -1770,8 +1938,11 @@ def final_post_text(sc, our_team, opp_team):
 
 
 def started_post_text(t1, t2):
-    return ("🏟️ <b>МАТЧ НАЧАЛСЯ!</b>\n\n🆚 <b>" + esc(disp_name(t1))
-            + " — " + esc(disp_name(t2))
+    """Пост «МАТЧ НАЧАЛСЯ»: t1 — наша команда, t2 — соперник; порядок
+    на табло хозяин — гость."""
+    h, a = (t1, t2) if OUR_IS_HOME else (t2, t1)
+    return ("🏟️ <b>МАТЧ НАЧАЛСЯ!</b>\n\n🆚 <b>" + esc(disp_name(h))
+            + " — " + esc(disp_name(a))
             + "</b>\n\nДержим кулаки за команду! 👊")
 
 
@@ -1786,7 +1957,8 @@ def load_page_bundle(match_url):
         return None
     html = jina_full_html(match_url)
     t1, t2 = parse_teams(md)
-    print("Команды:", t1, "vs", t2)
+    print("Команды:", disp_name(t1), "vs", disp_name(t2))
+    # t1 — всегда наша команда; хозяин/гость отдельно
     OUR_IS_HOME = OUR_KEY in t1.upper()
     ha = detect_home_away(md, html, t1)
     if ha is not None:
@@ -1829,7 +2001,8 @@ def load_page_bundle(match_url):
     standings = standings_with_cache(load_state(), t1, t2)
     proto = jina(match_url + "?active=protocol")
     ev_md = jina(match_url + "?active=events")
-    lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
+    # t1 — всегда наша команда (v2.64)
+    lineup = our_lineup(md, proto, t1)
     if lineup:
         print("СОСТАВ — найдено", len(lineup), "игроков")
     else:
@@ -1849,7 +2022,8 @@ def replay_full():
     if not b:
         return
     t1, t2 = b["t1"], b["t2"]
-    opp = t2 if OUR_IS_HOME else t1
+    # t1 — всегда наша команда, t2 — соперник (v2.64)
+    opp = t2
     standings_text = ""
     if b["standings"]:
         standings_text = standings_block(b["standings"], t1, t2)
@@ -1886,20 +2060,20 @@ def replay_full():
           "season_stats": {}, "stats_synced_match_urls": []}
     sync_stats_safe(st, match_url=MATCH_URL)
     post_events(events, st, MATCH_URL, do_send=True)
+    # Счёт событий уже нормализован [наши, соперник]
     sc = events[-1]["score"] if events else None
     if not sc or sc == [0, 0]:
         fs = final_score_from_page(b["md"], t1, t2) \
             or html_score(b["html"], t1, t2)
         if fs:
-            sc = fs
+            # счёт страницы [хозяин, гость] -> [наши, соперник]
+            sc = list(fs) if OUR_IS_HOME else [fs[1], fs[0]]
     if not sc:
         print("Итоговый счёт не определён — итоговый пост пропущен")
         return
     time.sleep(3)
     print("---- МАТЧ ЗАВЕРШЁН ----")
-    our_team = t1 if OUR_IS_HOME else t2
-    opp_team = t2 if our_team == t1 else t1
-    send(final_post_text(sc, our_team, opp_team))
+    send(final_post_text(sc, t1, t2))
     sync_stats_safe(st, force=True, match_url=MATCH_URL)
     print("Трат ключа Jina за реплей:", _KEY_SPENDS["n"])
     print("Трат Firecrawl за реплей:", _FC_SPENDS["n"])
@@ -1975,7 +2149,7 @@ def main():
         else:
             ts = st0.get("match_pending_ts", 0)
             if ts and time.time() - ts < 7200:
-                print("Матч в кэше без дата — перепроверим через",
+                print("Матч в кэше без даты — перепроверим через",
                       format((7200 - (time.time() - ts)) / 60, ".0f"),
                       "минут")
                 return
@@ -2059,7 +2233,8 @@ def main():
             print("Страница матча не скачалась")
             continue
         t1, t2 = parse_teams(md)
-        if OUR_KEY not in t1.upper() and OUR_KEY not in t2.upper():
+        # t1 — всегда наша команда (v2.64); проверка на всякий случай
+        if OUR_KEY not in t1.upper():
             print("Это не наш матч:", t1, t2)
             return
         OUR_IS_HOME = OUR_KEY in t1.upper()
@@ -2067,7 +2242,8 @@ def main():
             OUR_IS_HOME = cal_is_home
             print("Хозяин/гость из календаря:",
                   "мы дома" if OUR_IS_HOME else "мы гости")
-        print("Команды:", t1, "vs", t2, "| Мы хозяева:", OUR_IS_HOME)
+        print("Команды:", disp_name(t1), "vs", disp_name(t2),
+              "| Мы хозяева:", OUR_IS_HOME)
         try:
             page_date, page_time, page_loc = extract_match_info(md, "",
                                                                 t1, t2)
@@ -2144,7 +2320,8 @@ def main():
 
     proto = jina(match_url + "?active=protocol")
     ev_md = jina(match_url + "?active=events")
-    lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
+    # t1 — всегда наша команда (v2.64)
+    lineup = our_lineup(md, proto, t1)
 
     st = load_state()
     if st.get("match_date") != tk:
@@ -2210,8 +2387,9 @@ def main():
         except Exception:
             print("Ошибка блока таблиц (продолжаем):")
             print(traceback.format_exc())
-        post = announcement(disp_name(t2 if OUR_IS_HOME else t1),
-                            eff_date, TIME_STR, LOCATION, standings_text)
+        # Соперник — всегда t2 (v2.64)
+        post = announcement(disp_name(t2), eff_date, TIME_STR, LOCATION,
+                            standings_text)
         print("---- АНОНС ----")
         send_with_photo(post, announce_photo())
         st["announced"] = tk
@@ -2251,7 +2429,7 @@ def main():
         win_now = win_start <= now < ann_until
 
         if win_now and st.get("lineup") != tk:
-            nlineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
+            nlineup = our_lineup(md, proto, t1)
             if nlineup:
                 lineup = nlineup
                 print("СОСТАВ — найдено", len(lineup), "игроков")
@@ -2294,7 +2472,9 @@ def main():
                     page_sc = final_score_from_page(md, t1, t2) \
                         or html_score(html, t1, t2)
                     if page_sc:
-                        cur = list(page_sc)
+                        # счёт страницы [хозяин, гость] -> [наши, соперник]
+                        cur = list(page_sc) if OUR_IS_HOME \
+                            else [page_sc[1], page_sc[0]]
                 if cur:
                     pend = st.get("final_pending_score")
                     pend_ts = st.get("final_pending_ts", 0)
@@ -2321,10 +2501,8 @@ def main():
                         st.pop("final_pending_score", None)
                         st.pop("final_pending_ts", None)
                         save_state(st)
-                        sc = st["score"]
-                        our_team = t1 if OUR_IS_HOME else t2
-                        opp_team = t2 if our_team == t1 else t1
-                        send(final_post_text(sc, our_team, opp_team))
+                        # счёт уже [наши, соперник]
+                        send(final_post_text(list(st["score"]), t1, t2))
                         sync_stats_safe(st, force=True,
                                         match_url=match_url)
                         print("Трат ключа Jina за прогон:",
