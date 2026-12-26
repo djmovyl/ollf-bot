@@ -8,15 +8,17 @@ bot.py не изменяется: загрузчики, парсеры и send()
 player_numbers.json (база игровых номеров), h2h_years.json (годы
 матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
-v1.26: fc_md_clean перевёрнут — сначала снимаются бэкслэш-эскейпы
-(Firecrawl экранирует скобки, на экранированном тексте регэксп
-вложенности не работал), затем разворачиваются вложенные ссылки,
-включая ломаную форму без открывающей скобки внешней ссылки
-('![A](u)](v)'). Имена команд чистятся от экранированных хвостов
-('\\'). Из-за этого сломался и разбор ссылок команд со страницы
-матча: parse_teams_local не видел наш team_id, падал в фолбэк на
-bot.parse_teams, тот брал первую пару ссылок сайдбара — в посте
-появлялась «Молодость». Очистка локальная и идемпотентна."""
+v1.27: экранирование Firecrawl снимается циклом до стабильности
+(двойные бэкслэши вида '\\[' превращаются в '[' за два прохода),
+затем разворачиваются вложенные ссылки-картинки, включая ломаную
+форму без открывающей скобки внешней ссылки ('![A](u)](v)' ->
+'[A](v)'). Имена команд схлопывают пробелы и хвосты экранирования.
+Разбор строки таблицы ищет блок цифр и перед именем, и после имени
+(с вычищением колонки формы П/В/Н, окно после имени сокращено до
+120 символов против мусорных цифр соседних строк). Тела строк
+«Личных встреч» дочищаются от остаточных '\\' и скобок. Сбои
+сохранения кэшей печатают текст исключения. При неот найденной
+дате матча печатается срез строк календаря выше выбранного."""
 
 import os
 import re
@@ -29,7 +31,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.26 (26.12.2026)"
+VERSION = "opponent-1.27 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -43,31 +45,36 @@ OUR_TEAM_ID = getattr(bot, "OUR_TEAM_ID", 1381365)
 
 # --- Очистка маркдауна Firecrawl (идемпотентна) --------------------
 
-FC_UNWRAP = re.compile(
-    r"\[?\s*!\[([^\]]*)\]\([^)]*\)\s*\]?\s*\(([^)]+)\)")
+FC_UNWRAP = re.compile(r"\[?!\[([^\]]*)\]\([^)]*\)\]?\(([^)]+)\)")
+ESC_MD = re.compile(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])")
 
 
 def fc_md_clean(s):
-    """Маркдаун Firecrawl -> вид парсеров. Порядок операций важен:
-    1) сначала снимаем бэкслэш-эскейпы — Firecrawl экранирует скобки,
-       и на экранированном тексте регэксп вложенности не срабатывает;
-    2) затем разворачиваем вложенные ссылки-картинки, включая ломаную
-       форму без открывающей скобки внешней ссылки:
+    """Маркдаун Firecrawl -> вид парсеров. Цикл до стабильности:
+    1) бэкслэш-эскейпы снимаются повторно — Firecrawl экранирует
+       двойными бэкслэшами ('\\\\[' -> '[' за два прохода);
+    2) затем разворачиваются вложенные ссылки-картинки, включая
+       ломаную форму без открывающей скобки внешней ссылки:
        '[![A](u)](v)' и '![A](u)](v)' -> '[A](v)'.
-    Локальная версия всегда применяется: порядок операций в bot.py
-    может отличаться, здесь — канонический. Идемпотентна."""
+    Идемпотентно: повторный вызов ничего не меняет."""
     if not s:
         return s
-    s = re.sub(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])",
-               r"\1", s)
-    s = FC_UNWRAP.sub(lambda m: "[" + m.group(1).strip()
-                      + "](" + m.group(2) + ")", s)
+    for _ in range(6):
+        new = re.sub(r"\\\s*\n", "\n", s)
+        new = ESC_MD.sub(r"\1", new)
+        new = FC_UNWRAP.sub(
+            lambda m: "[" + m.group(1).strip() + "](" + m.group(2) + ")",
+            new)
+        if new == s:
+            break
+        s = new
     return s
 
 
 def _clean_name(nm):
-    """Имя команды: пробелы + экранированные хвосты '\\'.strip()."""
-    return nm.strip().strip("\\").strip()
+    """Имя команды: бэкслэши в пробелы, схлопывание пробелов,
+    срез хвостов экранирования ('Банк ДОМ.РФ\\' -> 'Банк ДОМ.РФ')."""
+    return re.sub(r"\s+", " ", nm.replace("\\", " ")).strip()
 
 
 # --- Локальные парсеры команд (по team_id) -------------------------
@@ -128,7 +135,8 @@ def fetch_html(url):
 
 
 def tables_text_cached():
-    """Кэш хранит уже очищенный текст. После смены формата скачивания
+    """Турнирная таблица с кэшем на 24 часа — самая тяжёлая страница.
+    Кэш хранит уже очищенный текст; после смены формата скачивания
     старый кэш протухает — удаляется вручную."""
     try:
         with open(TABLES_FILE) as f:
@@ -147,41 +155,68 @@ def tables_text_cached():
                 json.dump({"ts": time.time(), "md": md}, f,
                           ensure_ascii=False)
             print("Таблица: кэш обновлён,", len(md), "символов")
-        except Exception:
-            print("Не удалось сохранить кэш таблицы:", TABLES_FILE)
+        except Exception as e:
+            print("Не удалось сохранить кэш таблицы:", e)
     return md
 
 
 # --- Локальный разбор standings (терпит колонку формы) --------------
 
-def _flatten_table(s):
-    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
-    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
-    s = s.replace("|", " ").replace("*", " ")
-    return re.sub(r"\s+", " ", s)
-
-
+BEFORE_NUM8 = re.compile(
+    r"(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})"
+    r"\s+(\d{1,3})\s*[-–—]\s*(\d{1,3})\s+(\d{1,3})\s*$")
+BEFORE_NUM7 = re.compile(
+    r"(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})"
+    r"\s+(\d{1,3})\s*[-–—]\s*(\d{1,3})\s+(\d{1,3})\s*$")
 TEAM_NUM7 = re.compile(
     r"(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})"
     r"\s+(\d{1,3})\s*[-–—]\s*(\d{1,3})\s+(\d{1,3})")
 
 
+def _strip_form_tokens(text):
+    """Колонка формы Firecrawl: одиночные В/Н/П и дефисы между
+    ними — выбрасываются из окна разбора."""
+    out = []
+    for t in text.split(" "):
+        if t in ("", "-", "—", "–", "В", "Н", "П"):
+            continue
+        out.append(t)
+    return " ".join(out)
+
+
 def _team_row_local(clean, name):
-    """Числа И В Н П МЗ-МП О ищем в окне 400 симв. после имени
-    (пропуская буквы формы). Не нашлось — печатаем окно отладки."""
+    """Строка таблицы. Форматы, подтверждённые прогонами:
+    'место Имя [Казань] - П - В - Н ... О' (Firecrawl) и
+    'место И В Н П МЗ - МП О Имя' (плоский HTML). Сначала ищем
+    блок цифр перед именем (до 200 симв.), затем после имени
+    (окно 120 симв. с вычищенной формой). Не нашлось — окно
+    отладки вокруг имени, теперь уже по чистому тексту."""
     tries = [name]
-    if " Казань" not in name and "Казань" in name:
-        tries.append(name.replace("Казань", "").strip())
-    if " Казань" not in name:
-        tries.append(name + " Казань")
+    short = name.replace(" Казань", "").strip()
+    if short and short != name:
+        tries.append(short)
     last_seen = None
     for cand in tries:
         for m in re.finditer(re.escape(cand), clean):
             last_seen = m.start()
-            before = clean[max(0, m.start() - 8): m.start()]
+            before = clean[max(0, m.start() - 200): m.start()]
             pm = re.search(r"(\d{1,2})\s*$", before)
             place = int(pm.group(1)) if pm else None
-            after = clean[m.end(): m.end() + 400]
+            bm = BEFORE_NUM8.search(before)
+            if bm:
+                return {"place": int(bm.group(1)),
+                        "games": int(bm.group(2)),
+                        "gf": int(bm.group(6)),
+                        "ga": int(bm.group(7)),
+                        "pts": int(bm.group(8))}
+            bm = BEFORE_NUM7.search(before)
+            if bm and place is not None:
+                return {"place": place,
+                        "games": int(bm.group(1)),
+                        "gf": int(bm.group(5)),
+                        "ga": int(bm.group(6)),
+                        "pts": int(bm.group(7))}
+            after = _strip_form_tokens(clean[m.end(): m.end() + 120])
             fm = TEAM_NUM7.search(after)
             if fm:
                 return {"place": place,
@@ -193,6 +228,13 @@ def _team_row_local(clean, name):
         print("СТРОКА НЕ РАСПОЗНАНА (для отладки), окно вокруг имени:",
               clean[max(0, last_seen - 60): last_seen + 250])
     return None
+
+
+def _flatten_table(s):
+    s = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", s)
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)
+    s = s.replace("|", " ").replace("*", " ")
+    return re.sub(r"\s+", " ", s)
 
 
 def parse_standings_local(tmd, t1, t2):
@@ -222,8 +264,11 @@ def load_own():
 
 
 def save_own(s):
-    with open(OWN_STATE, "w") as f:
-        json.dump(s, f)
+    try:
+        with open(OWN_STATE, "w") as f:
+            json.dump(s, f)
+    except Exception as e:
+        print("Не удалось сохранить состояние:", e)
 
 
 def load_numbers():
@@ -238,8 +283,8 @@ def save_numbers(d):
     try:
         with open(NUMBERS_FILE, "w") as f:
             json.dump(d, f, ensure_ascii=False)
-    except Exception:
-        print("Не удалось сохранить базу номеров:", NUMBERS_FILE)
+    except Exception as e:
+        print("Не удалось сохранить базу номеров:", e)
 
 
 def load_years():
@@ -252,10 +297,10 @@ def load_years():
 
 def save_years(d):
     try:
-        with open(YEARS_FILE) as f:
+        with open(YEARS_FILE, "w") as f:
             json.dump(d, f)
-    except Exception:
-        print("Не удалось сохранить годы матчей:", YEARS_FILE)
+    except Exception as e:
+        print("Не удалось сохранить годы матчей:", e)
 
 
 def num_str(x):
@@ -409,7 +454,9 @@ def h2h_info(match_url, our_team):
             m = tail_re.search(part)
             if m:
                 part = part[:m.start()]
-            body = re.sub(r"\s+", " ", part).strip().strip(",; ")
+            body = re.sub(r"\\+", " ", part)
+            body = re.sub(r"[\[\]]+", " ", body)
+            body = re.sub(r"\s+", " ", body).strip().strip(",; ")
             found.append({"mid": mid,
                           "date": core_str_of(dc) if dc else pending,
                           "body": body[:120]})
@@ -716,6 +763,17 @@ def main():
     if not match_url:
         print("Наш матч не найден — выходим")
         return
+    if mdate is None:
+        mid_m = re.search(r"match/(\d+)", match_url)
+        if mid_m:
+            print("---- СТРОКИ КАЛЕНДАРЯ ВЫШЕ ВЫБРАННОГО МАТЧА "
+                  "(для отладки дат) ----")
+            lines = cal.splitlines()
+            for i, ln in enumerate(lines):
+                if mid_m.group(1) in ln:
+                    for x in lines[max(0, i - 12): i + 2]:
+                        print("|", x.strip()[:160])
+                    break
     test_match = os.environ.get("OPP_TEST_MATCH", "").strip()
     if test_match:
         if MODE != "test_log":
