@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.62 (27.12.2026)"
+VERSION = "bot-2.63 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -17,9 +17,7 @@ FIRECRAWL_API_KEY = os.environ.get("FIRECRAWL_API_KEY", "")
 # Эндпоинты по приоритету: v2 актуален, v1 — запасной (410 у старого)
 FIRECRAWL_APIS = ["https://api.firecrawl.dev/v2/scrape",
                   "https://api.firecrawl.dev/v1/scrape"]
-# Бюджет платных трат за прогон. Поднят с 15: бесплатных путей
-# практически нет (заглушки), живой цикл матч-дня ~150 минут при
-# опросе раз в минуту. Настраивается env-переменной.
+# Бюджет платных трат за прогон. Настраивается env-переменной.
 FIRECRAWL_MAX_PER_RUN = int(
     os.environ.get("FIRECRAWL_MAX_PER_RUN", "100"))
 # Фото анонса: файл assets/preview.jpg (приоритет) или секрет
@@ -120,6 +118,8 @@ CITY_WORDS = ("нижнекамск", "казань", "альметьевск", 
               "уфа", "нижний", "новгород", "набережные", "челны",
               "москва", "татарстан", "чемпионат", "лига", "турнир",
               "матч", "соперник", "емпионат")
+# Токены площадок, которые встречаются отдельной строкой
+VENUE_ALONE = ("тасма", "манеж физра", "манеж физрукова")
 
 # Шапка матч-дня: '15 ноября / воскресенье / 20:00'
 DT_LINE = re.compile(
@@ -128,7 +128,7 @@ DT_LINE = re.compile(
 NUM_DATE = re.compile(r"\b(\d{1,2})\.(\d{1,2})(?:\.(\d{4}))?\b")
 TIME_ONLY = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 VENUE_CTX = re.compile(
-    "(Манеж|Стадион|Арена|Спорткомплекс|ФОК)" + S + "+"
+    "(Манеж|Стадион|Арена|Спорткомплекс|ФОК|Тасма)" + S + "+"
     + "[A-ZА-ЯЁA-Za-z0-9][^" + S + "|,;]*")
 VENUE_STRIP = ".,;:!?()[]|«»\"'*"
 
@@ -140,6 +140,11 @@ TIME_STR = "уточняется"
 # Firecrawl — последний, платный, только после заглушек бесплатных
 PATH_PREF = ["worker", "allorigins", "codetabs", "direct", "jina",
              "firecrawl"]
+
+
+def disp_name(nm):
+    """Имя для постов: без хвоста 'Казань' (как на вывеске)."""
+    return re.sub(r"\s+Казань$", "", (nm or "").strip())
 
 
 def score_big(sc):
@@ -250,8 +255,13 @@ def send_with_photo(text, photo):
 
 
 def html_to_md(raw):
-    """HTML в грубый маркдаун (формат Jina). Относительные ссылки
-    дополняем до абсолютных: парсеры ждут полный 'https://ollf.ru/...'."""
+    """HTML в грубый маркдаун (формат парсеров). Относительные ссылки
+    дополняем до абсолютных. ВАЖНО (v2.63): внутренние теги внутри
+    текста ссылки заменяются пробелом, а не пустой строкой — иначе
+    имена команд и ролей слипаются ('FC ITPROVIDERКазань',
+    'Коротков АрсенийВР' — вратарь выпадал из состава). Ячейки
+    таблицы </td> и </th> дают новую строку — без этого календарь
+    склеивает время и площадки соседних матчей."""
     s = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw,
                flags=re.I | re.S)
 
@@ -261,12 +271,14 @@ def html_to_md(raw):
             href = "https:" + href
         elif href.startswith("/"):
             href = "https://ollf.ru" + href
-        text = re.sub(r"<[^>]*>", "", m.group(2)).strip()
+        text = re.sub(r"<[^>]*>", " ", m.group(2))
+        text = re.sub(r"\s+", " ", text).strip()
         return "[" + text + "](" + href + ")"
 
     s = re.sub(r"<a\s+[^>]*href\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</a>",
                _abs_link, s, flags=re.I | re.S)
-    s = re.sub(r"<(br|/p|/li|/tr|/h[1-6])[^>]*>", "\n", s, flags=re.I)
+    s = re.sub(r"<(br|/p|/li|/tr|/td|/th|/h[1-6])[^>]*>", "\n", s,
+               flags=re.I)
     s = re.sub(r"<li[^>]*>", "* ", s, flags=re.I)
     s = re.sub(r"<img[^>]*>", " ", s, flags=re.I)
     s = strip_tags(s)
@@ -460,8 +472,7 @@ def mark_key_fail():
 def jina_reader(url, html=False, no_cache=False, must_contain=None):
     """Jina Reader ступенями: 2 анонимные попытки на исходном адресе,
     2 с обходом кэша (?r=2 или nonce), 1 с ключом (не чаще раза
-    в 20 минут после заглушки). При упорной заглушке Firecrawl в
-    конце цепочки надёжнее 20 повторов одного пути."""
+    в 20 минут после заглушки)."""
     h0 = {"X-Return-Format": "html" if html else "markdown",
           "X-Retain-Images": "none"}
     h1 = dict(h0)
@@ -563,8 +574,7 @@ def remember_path(name):
 def jina(url, html=False, must_contain=None, no_cache=False):
     """Общий загрузчик: пути в запомненном порядке (worker, прокси,
     direct, Jina Reader, Firecrawl). must_contain — маркер настоящей
-    страницы, заглушка анти-бота им отбрасывается. no_cache=True —
-    живой опрос с nonce (для Jina; Firecrawl кэша не имеет)."""
+    страницы, заглушка анти-бота им отбрасывается."""
     for name in list(PATH_PREF):
         if name == "worker":
             raw = worker_fetch(url)
@@ -733,8 +743,8 @@ def standings_block(standings, t1, t2):
         return ""
 
     def ln(team, d):
-        s = (esc(team) + " — <b>" + str(d["place"]) + "-е место</b>, "
-             + str(d["pts"]) + " "
+        s = (esc(disp_name(team)) + " — <b>" + str(d["place"])
+             + "-е место</b>, " + str(d["pts"]) + " "
              + plural(d["pts"], "очко", "очка", "очков"))
         if d.get("gf") is not None:
             s += (" (" + str(d["games"]) + " "
@@ -794,7 +804,8 @@ def pin_tokens(text):
 
 
 def find_location(texts, date_positions, quiet=False):
-    """Локация: 📍, ближайшая к дате матча; фолбэк — регэксп площадки."""
+    """Локация: 📍, ближайшая к дате матча; фолбэк — регэксп площадки
+    или известное название отдельной строкой (Тасма, Манеж Физра)."""
     best = None
     for text, dpos in zip(texts, date_positions):
         if not text or not dpos:
@@ -811,6 +822,9 @@ def find_location(texts, date_positions, quiet=False):
         if not text:
             continue
         for line in text.splitlines():
+            t = line.strip().strip(VENUE_STRIP)
+            if t.lower() in VENUE_ALONE:
+                return t
             m = VENUE_CTX.search(line)
             if m:
                 return m.group(0).strip()
@@ -856,8 +870,7 @@ def extract_match_info(md, html, t1, t2, quiet=False):
         good = cands
     else:
         good = [c for c in cands
-                if (c[2][1], c[2][2])
-                >= (today.month, today.day)]
+                if (c[2][1], c[2][2]) >= (today.month, today.day)]
         if not good:
             print("Все даты шапки в прошлом (кандидаты:",
                   [(c[2], c[3]) for c in cands[:5]],
@@ -913,12 +926,9 @@ def _team_name_ok(nm):
 
 
 def parse_teams(md):
-    """Имена команд со страницы матча. Маркер 'События матча' в
-    Firecrawl-маркдауне не находится, поэтому зону не режем, а
-    опираемся на наш team_id: наша команда — по OUR_TEAM_ID,
+    """Имена команд со страницы матча. Наша команда — по OUR_TEAM_ID,
     соперник — вторая команда в той же строке с ссылкой на матч
-    либо в окне ±4 строк (ломаные ссылки Firecrawl разрывают
-    строку). Без этого Firecrawl-страница отдавала чужие команды
+    либо в окне ±4 строк. Без этого страница отдаёт чужие команды
     из боковых блоков."""
     pairs = []
     for m in TEAM_LINK.finditer(md):
@@ -959,6 +969,32 @@ def parse_team_ids(md):
         if _team_name_ok(name) and name not in ids:
             ids[name] = int(m.group(2))
     return ids
+
+
+def detect_home_away(md, html, our_name):
+    """Хозяин ли наша команда: в шапке страницы счёт стоит между
+    именами команд, первым идёт хозяин. Если наша команда по счёту
+    СПРАВА — мы гости. Счёт 0:0 и ' - : - ' (без цифр) не матчатся —
+    тогда возвращаем None (решит календарь или фолбэк)."""
+    texts = [md] + ([html_text(html)] if html else [])
+    for text in texts:
+        if not text:
+            continue
+        zone = text[:8000]
+        for m in SCORE_ANY.finditer(zone):
+            a, b = int(m.group(1)), int(m.group(2))
+            if a > 15 or b > 15:
+                continue
+            lo = max(0, m.start() - 400)
+            win = zone[lo: m.end() + 400]
+            p_our = find_name_pos(win, our_name)
+            if p_our < 0:
+                continue
+            home = p_our < (m.start() - lo)
+            print("Хозяин/гость из шапки:", our_name,
+                  "->", "хозяева" if home else "гости")
+            return home
+    return None
 
 
 def is_junk(name):
@@ -1046,8 +1082,7 @@ def md_events(md):
     out, score = [], [0, 0]
     for raw in md.splitlines():
         s = raw.strip()
-        # События идут списком и таблицей — снимаем ячейки; TIME_PAT
-        # специфичен для строк событий, ложных срабатываний нет
+        # События идут списком и таблицей — снимаем ячейки
         if "|" in s:
             s = s.replace("|", " ").strip()
         m = TIME_PAT.search(s)
@@ -1096,10 +1131,13 @@ def md_events(md):
     return out
 
 
-def merge_events(md, proto):
+def merge_events(md, proto, ev_md=None):
+    """События из маркдауна страницы, вкладки событий и протокола."""
     evs = []
     seen = set()
     sources = [md_events(md)]
+    if ev_md:
+        sources.append(md_events(ev_md))
     if proto:
         sources.append(md_events(proto))
     for src in sources:
@@ -1115,10 +1153,11 @@ def merge_events(md, proto):
     evs.sort(key=lambda e: e["minute"])
     if not evs and not _DEBUG_DUMPED["events"]:
         _DEBUG_DUMPED["events"] = True
-        print("---- СЫРЫЕ СТРОКИ СОБЫТИЙ (протокол, первые 60 строк) ----")
-        src = proto or md or ""
+        src = ev_md or proto or md or ""
+        print("---- СЫРЫЕ СТРОКИ СОБЫТИЙ (первый источник, 60 строк) ----")
         idx = src.find("События")
-        zone = src[max(0, idx - 200): idx + 3000] if idx >= 0 else src[:3000]
+        zone = src[max(0, idx - 200): idx + 3000] \
+            if idx >= 0 else src[:3000]
         shown = 0
         for line in zone.splitlines():
             s = line.strip()
@@ -1174,12 +1213,16 @@ def live_events(html):
 
 
 def name_variants(name):
-    """Варианты имени: полное, без 'г.Казань', первые два слова."""
+    """Варианты имени: полное, без 'г.Казань', без хвоста 'Казань',
+    первые два слова."""
     vs = [name]
     n = re.sub(r"\s*г\.\s*\S+\s*$", "", name).strip()
     if n and n not in vs:
         vs.append(n)
-    w = n.split()
+    n2 = disp_name(n)
+    if n2 and n2 not in vs:
+        vs.append(n2)
+    w = n2.split()
     if len(w) >= 2:
         short = " ".join(w[:2])
         if short not in vs:
@@ -1249,9 +1292,9 @@ def classify_card(html, tstr, player):
 
 
 def final_score_from_page(md, t1=None, t2=None):
-    """Фолбэк итогового счёта из шапки страницы (до 'События матча').
-    Принимаются '1 : 1' и '1 - 1'; счёт только между полными именами
-    обеих команд; >15 отсекаем (защита от времени '20:00')."""
+    """Фолбэк итогового счёта из шапки страницы. Принимаются '1 : 1'
+    и '1 - 1'; счёт только между именами обеих команд; >15 отсекаем
+    (защита от времени '20:00')."""
     if not md:
         return None
     idx = md.find("События матча")
@@ -1337,7 +1380,7 @@ def render_post(ev):
     return None
 
 
-def build_events(md, html, proto, lineup, t1=None, t2=None):
+def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None):
     our_names = set(n for _, n, _ in lineup) if lineup else set()
     if not our_names:
         print("ВНИМАНИЕ: состав пуст — «наши/соперник» по team_id бейджа")
@@ -1361,7 +1404,7 @@ def build_events(md, html, proto, lineup, t1=None, t2=None):
     live_evs = live_events(html)
     if live_evs:
         print("Лайв-события из HTML:", len(live_evs))
-    proto_evs = merge_events(md, proto)
+    proto_evs = merge_events(md, proto, ev_md)
     if live_evs:
         proto_evs = [e for e in proto_evs
                      if e["et"] != "card"
@@ -1529,13 +1572,15 @@ def line_date(s, today):
     return None
 
 
-def find_our_match(cal_md, today):
-    """Наш матч в календаре (формат Firecrawl): дата до 200 строк
-    вверх и до 30 вниз (заголовки дней разнесены — день включает
-    матчи трёх групп), время и площадка в окне 20 вверх/5 вниз.
-    Площадка: короткая строка без цифр и скобок; строки-тексты
-    разорванных ссылок отбрасываются. Приоритет: сегодня, затем
-    ближайший будущий, затем ближайший будущий без даты."""
+def find_our_match(cal_md, today, prefer_url=None):
+    """Наш матч в календаре (оба формата — Firecrawl и worker): дата
+    до 200 строк вверх и до 30 вниз. Время и площадка ищутся ОТ
+    строки матча наружу по близости — в формате worker строка
+    '13:50 Тасма' стоит прямо над матчем, а дальние строки
+    принадлежат другим матчам. Площадка: короткая строка без цифр
+    и скобок либо хвост строки времени ('* 13:50 Тасма').
+    prefer_url — приоритетный матч (реплей).
+    Возвращает (url, date, time, venue, our_is_home)."""
     cands = []
     lines = cal_md.splitlines()
     for i, raw in enumerate(lines):
@@ -1546,10 +1591,20 @@ def find_our_match(cal_md, today):
         if not m:
             continue
         lo, hi = max(0, i - 20), min(len(lines), i + 5)
-        nb = [(j, lines[j].strip()) for j in range(lo, hi)
-              if lines[j].strip()]
-        ctx = " | ".join(x for _, x in nb)
-        tm = re.search(r"\b(\d{1,2}):(\d{2})\b", ctx)
+        # Строки окна в порядке удалённости от матча (ближние раньше)
+        nb = []
+        for dist in range(0, max(i - lo, hi - i - 1) + 1):
+            for j in ([i] if dist == 0 else [i - dist, i + dist]):
+                if lo <= j < hi and lines[j].strip():
+                    nb.append((j, lines[j].strip()))
+        tm = None
+        tm_line = None
+        for j, x in nb:
+            mt = re.search(r"\b(\d{1,2}):(\d{2})\b", x)
+            if mt:
+                tm = (int(mt.group(1)), int(mt.group(2)))
+                tm_line = x
+                break
         date = None
         date_src = None
         for j in range(i, max(-1, i - 200), -1):
@@ -1563,67 +1618,102 @@ def find_our_match(cal_md, today):
                 if date:
                     date_src = lines[j].strip()[:100] + " (ниже)"
                     break
-        # Площадка: короткая строка без цифр/скобок; отбрасываем
+        # Площадка: 1) хвост строки времени ('* 13:50 Тасма [Команда]')
+        # 2) короткая строка без цифр/скобок; отбрасываем
         # строки-тексты разорванных ссылок (след. строка с '](')
         s_words = set(re.findall(r"[а-яёa-z0-9.]{3,}", s.lower()))
         venue = None
-        for k, (j, x) in enumerate(nb):
-            if j == i or x == s:
-                continue
-            if "[" in x or "(" in x or re.search(r"\d", x):
-                continue
-            if len(x.split()) > 3:
-                continue
-            low = x.lower()
-            if low.startswith("-") or "не задано" in low:
-                continue
-            if low in CITY_WORDS or low in WEEKDAYS_RU \
-                    or low in MONTHS_RU:
-                continue
-            nxt = nb[k + 1][1] if k + 1 < len(nb) else ""
-            if "](" in nxt:
-                continue
-            toks = re.findall(r"[а-яёa-z0-9.]{3,}", low)
-            if any(t in s_words for t in toks):
-                continue
-            if any(w in ("лого", "команды") for w in low.split()):
-                continue
-            venue = x
-            break
+        if tm_line:
+            mv = re.match(r"^\*?\s*\d{1,2}:\d{2}\s+(.+)$", tm_line)
+            if mv:
+                tail = mv.group(1).split("[")[0].strip(VENUE_STRIP)
+                if tail and not re.search(r"\d", tail):
+                    cand_v = " ".join(tail.split()[:3])
+                    if cand_v.lower() not in CITY_WORDS \
+                            and cand_v.lower() not in WEEKDAYS_RU \
+                            and cand_v.lower() not in MONTHS_RU:
+                        venue = cand_v
+        if venue is None:
+            for k, (j, x) in enumerate(nb):
+                if j == i or x == s:
+                    continue
+                if "[" in x or "(" in x or re.search(r"\d", x):
+                    continue
+                if len(x.split()) > 3:
+                    continue
+                low = x.lower()
+                if low.startswith("-") or "не задано" in low:
+                    continue
+                if low in CITY_WORDS or low in WEEKDAYS_RU \
+                        or low in MONTHS_RU:
+                    continue
+                nxt = nb[k + 1][1] if k + 1 < len(nb) else ""
+                if "](" in nxt:
+                    continue
+                toks = re.findall(r"[а-яёa-z0-9.]{3,}", low)
+                if any(t in s_words for t in toks):
+                    continue
+                if any(w in ("лого", "команды") for w in low.split()):
+                    continue
+                if any(x.strip().lower() in VENUE_ALONE for w in [x]):
+                    pass
+                venue = x
+                break
+        # Хозяин/гость: наша ссылка ДО якоря матча — мы дома
+        anchor = s.find("match/" + m.group(1))
+        pos_our = s.upper().find(OUR_KEY)
+        is_home = (pos_our < anchor) if (pos_our >= 0 and anchor >= 0) \
+            else None
         print("Кандидат календаря:", s[:80], "| дата:", date,
               "| время:", tm.group(0) if tm else None,
-              "| площадка:", venue, "| будущий:", "- : -" in ctx)
+              "| площадка:", venue,
+              "| наши дома:", is_home,
+              "| будущий:", "- : -" in ctx_str(nb))
         if date_src:
             print("  дата из строки:", date_src)
         cands.append({"url": "https://ollf.ru/match/" + m.group(1),
                       "line": s, "date": date,
-                      "time": (int(tm.group(1)), int(tm.group(2)))
-                              if tm else None,
-                      "venue": venue,
-                      "upcoming": "- : -" in ctx})
+                      "time": tm, "venue": venue, "is_home": is_home,
+                      "upcoming": "- : -" in " | ".join(
+                          x for _, x in nb)})
     if not cands:
-        return "", None, None, None
-    tk = (today.year, today.month, today.day)
-    today_pool = [c for c in cands if c["date"] == tk]
-    if today_pool:
-        pick = ([c for c in today_pool if c["upcoming"]] or today_pool)[0]
-    else:
-        future = sorted([c for c in cands
-                         if c["date"] and c["date"] > tk],
-                        key=lambda c: c["date"])
-        if not future:
-            upcoming_nodate = [c for c in cands if c["upcoming"]]
-            if not upcoming_nodate:
-                print("В календаре нет нашего матча ни на сегодня, "
-                      "ни в будущем (кандидатов:", len(cands), ")")
-                return "", None, None, None
-            pick = upcoming_nodate[0]
+        return "", None, None, None, None
+    pick = None
+    if prefer_url:
+        for c in cands:
+            if c["url"] == prefer_url:
+                pick = c
+                print("Приоритетный матч найден в календаре:",
+                      prefer_url)
+                break
+    if pick is None:
+        tk = (today.year, today.month, today.day)
+        today_pool = [c for c in cands if c["date"] == tk]
+        if today_pool:
+            pick = ([c for c in today_pool if c["upcoming"]]
+                    or today_pool)[0]
         else:
-            pick = future[0]
+            future = sorted([c for c in cands
+                             if c["date"] and c["date"] > tk],
+                            key=lambda c: c["date"])
+            if not future:
+                upcoming_nodate = [c for c in cands if c["upcoming"]]
+                if not upcoming_nodate:
+                    print("В календаре нет нашего матча ни на сегодня, "
+                          "ни в будущем (кандидатов:", len(cands), ")")
+                    return "", None, None, None, None
+                pick = upcoming_nodate[0]
+            else:
+                pick = future[0]
     print("Строка календаря:", pick["line"][:300])
     print("Дата из календаря:", pick["date"], "| время:",
           pick["time"], "| площадка:", pick["venue"])
-    return (pick["url"], pick["date"], pick["time"], pick["venue"])
+    return (pick["url"], pick["date"], pick["time"], pick["venue"],
+            pick["is_home"])
+
+
+def ctx_str(nb):
+    return " | ".join(x for _, x in nb)
 
 
 def announcement(opponent, mdate, time_str, loc, standings_text=""):
@@ -1633,10 +1723,10 @@ def announcement(opponent, mdate, time_str, loc, standings_text=""):
         ds = str(d) + " " + MONTHS_RU[mo - 1] + ", "
         ds += WEEKDAYS_RU[datetime(y, mo, d).weekday()]
     body = ("🔥⚽️ <b>FC ITPROVIDER — ДЕНЬ МАТЧА!</b> 🔥⚽️\n\n"
-            "🆚 Соперник: «" + esc(opponent) + "»\n"
+            "🆚 Соперник: «" + esc(disp_name(opponent)) + "»\n"
             "🗓 Дата: " + ds + "\n"
             "⏱ Старт: " + time_str + " (МСК)\n"
-            "🗺 Локация: " + esc(loc))
+            "🗺 Локация: " + esc(disp_name(loc)))
     if standings_text:
         body += "\n\n" + standings_text
     if STREAM_URL:
@@ -1646,7 +1736,7 @@ def announcement(opponent, mdate, time_str, loc, standings_text=""):
 
 def hour_reminder(time_str, loc):
     if loc and loc != "уточняется":
-        loc_line = "📍 <b>" + esc(loc).upper() + "</b>"
+        loc_line = "📍 <b>" + esc(disp_name(loc)).upper() + "</b>"
     else:
         loc_line = ("📍 <b>Локация уточняется</b> — гляньте в календаре "
                     "турнира: " + esc(CALENDAR_URL))
@@ -1657,35 +1747,37 @@ def hour_reminder(time_str, loc):
 def final_post_text(sc, our_team, opp_team):
     """«МАТЧ ЗАВЕРШЁН»: счёт нормализуется (наши голы первыми)."""
     our, opp = (sc[0], sc[1]) if OUR_IS_HOME else (sc[1], sc[0])
+    our_t, opp_t = disp_name(our_team), disp_name(opp_team)
     if our > opp:
         emj = "🎉"
-        verdict = ("<b>" + esc(our_team) + " побеждает «" + esc(opp_team)
+        verdict = ("<b>" + esc(our_t) + " побеждает «" + esc(opp_t)
                    + "» со счётом " + str(our) + ":" + str(opp) + "!</b>")
         closer = "Спасибо за игру, команда! 💙"
     elif our < opp:
         emj = "😔"
-        verdict = ("«" + esc(opp_team) + "» оказывается сильнее — "
+        verdict = ("«" + esc(opp_t) + "» оказывается сильнее — "
                    + str(opp) + ":" + str(our) + ".")
         closer = "Разбираем ошибки и готовимся к следующей игре! 💪"
     else:
         emj = "🤝"
-        verdict = ("Ничья! " + esc(our_team) + " — «" + esc(opp_team)
+        verdict = ("Ничья! " + esc(our_t) + " — «" + esc(opp_t)
                    + "» " + str(our) + ":" + str(opp))
         closer = "Борьбу продолжаем — вперёд, ITPROVIDER! 💙"
     return ("🏁 <b>МАТЧ ЗАВЕРШЁН!</b>\n\n"
-            + esc(our_team) + " — " + esc(opp_team) + "\n\n"
+            + esc(our_t) + " — " + esc(opp_t) + "\n\n"
             + score_big((our, opp)) + "\n\n"
             + emj + " " + verdict + "\n\n" + closer)
 
 
 def started_post_text(t1, t2):
-    return ("🏟️ <b>МАТЧ НАЧАЛСЯ!</b>\n\n🆚 <b>" + esc(t1) + " — "
-            + esc(t2) + "</b>\n\nДержим кулаки за команду! 👊")
+    return ("🏟️ <b>МАТЧ НАЧАЛСЯ!</b>\n\n🆚 <b>" + esc(disp_name(t1))
+            + " — " + esc(disp_name(t2))
+            + "</b>\n\nДержим кулаки за команду! 👊")
 
 
 def load_page_bundle(match_url):
     """Загрузка страницы матча для тестовых режимов: md, HTML, шапка,
-    таблица, протокол, состав."""
+    таблица, протокол, вкладка событий, состав."""
     global OUR_IS_HOME
     init_path_pref()
     md = jina(match_url, must_contain="teams/application")
@@ -1696,6 +1788,10 @@ def load_page_bundle(match_url):
     t1, t2 = parse_teams(md)
     print("Команды:", t1, "vs", t2)
     OUR_IS_HOME = OUR_KEY in t1.upper()
+    ha = detect_home_away(md, html, t1)
+    if ha is not None:
+        OUR_IS_HOME = ha
+    print("Мы хозяева:", OUR_IS_HOME)
     mdate = mtime = None
     loc = "уточняется"
     try:
@@ -1719,8 +1815,8 @@ def load_page_bundle(match_url):
         try:
             cal = jina(CALENDAR_URL, must_contain=OUR_KEY)
             if cal:
-                cal_url, cal_date, cal_time, cal_venue = \
-                    find_our_match(cal, datetime.now(MSK).date())
+                _, _, _, cal_venue, _ = find_our_match(
+                    cal, datetime.now(MSK).date(), prefer_url=match_url)
                 if cal_venue:
                     loc = cal_venue
                     print("Локация из календаря:", loc)
@@ -1732,6 +1828,7 @@ def load_page_bundle(match_url):
         time_str = format(mtime[0], "02d") + ":" + format(mtime[1], "02d")
     standings = standings_with_cache(load_state(), t1, t2)
     proto = jina(match_url + "?active=protocol")
+    ev_md = jina(match_url + "?active=events")
     lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
     if lineup:
         print("СОСТАВ — найдено", len(lineup), "игроков")
@@ -1740,14 +1837,13 @@ def load_page_bundle(match_url):
     return {"md": md, "html": html, "t1": t1, "t2": t2,
             "mdate": mdate, "mtime": mtime, "time_str": time_str,
             "loc": loc, "standings": standings, "proto": proto,
-            "lineup": lineup}
+            "ev_md": ev_md, "lineup": lineup}
 
 
 def replay_full():
     """Реплей полного матч-дня на сыгранном матче: все посты боевого
     режима в боевом порядке, только в лог. Шапки с прошлыми датами
-    разрешены (_ALLOW_PAST_DATES) — матч-день реплеится на своей
-    настоящей дате."""
+    разрешены (_ALLOW_PAST_DATES)."""
     _ALLOW_PAST_DATES["flag"] = True
     b = load_page_bundle(MATCH_URL)
     if not b:
@@ -1776,8 +1872,8 @@ def replay_full():
     print("---- МАТЧ НАЧАЛСЯ ----")
     send(started_post_text(t1, t2))
     time.sleep(2)
-    events = build_events(b["md"], b["html"], b["proto"], b["lineup"],
-                          t1, t2)
+    events = build_events(b["md"], b["html"], b["proto"], b["ev_md"],
+                          b["lineup"], t1, t2)
     for e in events:
         info = e["player"]
         if e.get("assist"):
@@ -1812,8 +1908,8 @@ def replay_full():
 def clear_match_cache(st0):
     """Убрать матч из состояния (сыгран или без даты)."""
     for k in ("match_url", "match_url_date", "match_mdate",
-              "match_time", "match_venue", "no_match_date",
-              "no_match_ts", "match_pending_ts"):
+              "match_time", "match_venue", "match_is_home",
+              "no_match_date", "no_match_ts", "match_pending_ts"):
         st0.pop(k, None)
 
 
@@ -1844,6 +1940,7 @@ def main():
     st0 = load_state()
     match_url = ""
     mdate = mtime = cal_venue = None
+    cal_is_home = None
     if st0.get("match_url"):
         md0 = st0.get("match_mdate") or []
         cdate = (int(md0[0]), int(md0[1]), int(md0[2])) \
@@ -1869,6 +1966,7 @@ def main():
             mt = st0.get("match_time") or []
             mtime = (int(mt[0]), int(mt[1])) if len(mt) == 2 else None
             cal_venue = st0.get("match_venue")
+            cal_is_home = st0.get("match_is_home")
             print("Настал день матча из состояния:", match_url,
                   "| старт:", (format(mtime[0], "02d") + ":"
                                + format(mtime[1], "02d")) if mtime
@@ -1877,7 +1975,7 @@ def main():
         else:
             ts = st0.get("match_pending_ts", 0)
             if ts and time.time() - ts < 7200:
-                print("Матч в кэше без даты — перепроверим через",
+                print("Матч в кэше без дата — перепроверим через",
                       format((7200 - (time.time() - ts)) / 60, ".0f"),
                       "минут")
                 return
@@ -1895,7 +1993,8 @@ def main():
         if not cal:
             print("Календарь не скачался — выходим, повтор через 5 минут")
             return
-        match_url, mdate, mtime, cal_venue = find_our_match(cal, now.date())
+        match_url, mdate, mtime, cal_venue, cal_is_home = \
+            find_our_match(cal, now.date())
         if not match_url:
             st0["no_match_date"] = tk
             st0["no_match_ts"] = time.time()
@@ -1924,6 +2023,8 @@ def main():
                 st0["match_time"] = list(mtime)
             if cal_venue:
                 st0["match_venue"] = cal_venue
+            if cal_is_home is not None:
+                st0["match_is_home"] = cal_is_home
             st0.pop("no_match_date", None)
             save_state(st0)
             ts = (format(mtime[0], "02d") + ":"
@@ -1941,11 +2042,12 @@ def main():
                 st0["match_time"] = list(mtime)
             if cal_venue:
                 st0["match_venue"] = cal_venue
+            if cal_is_home is not None:
+                st0["match_is_home"] = cal_is_home
             st0.pop("no_match_date", None)
             st0.pop("match_pending_ts", None)
             save_state(st0)
-    # Страница матча: до двух попыток; полный HTML пока не качаем —
-    # без подтверждённой даты он бесполезен
+    # Страница матча: до двух попыток
     global OUR_IS_HOME, START_H, START_M, TIME_STR
     t1 = t2 = None
     md = html = ""
@@ -1961,6 +2063,10 @@ def main():
             print("Это не наш матч:", t1, t2)
             return
         OUR_IS_HOME = OUR_KEY in t1.upper()
+        if cal_is_home is not None:
+            OUR_IS_HOME = cal_is_home
+            print("Хозяин/гость из календаря:",
+                  "мы дома" if OUR_IS_HOME else "мы гости")
         print("Команды:", t1, "vs", t2, "| Мы хозяева:", OUR_IS_HOME)
         try:
             page_date, page_time, page_loc = extract_match_info(md, "",
@@ -2037,6 +2143,7 @@ def main():
     print("Старт матча:", TIME_STR, "| Локация:", LOCATION)
 
     proto = jina(match_url + "?active=protocol")
+    ev_md = jina(match_url + "?active=events")
     lineup = our_lineup(md, proto, t1 if OUR_IS_HOME else t2)
 
     st = load_state()
@@ -2044,7 +2151,7 @@ def main():
         old = {k: st[k] for k in STATS_KEYS if k in st}
         old.update({k: st[k] for k in ("match_url", "match_url_date",
                                        "match_mdate", "match_time",
-                                       "match_venue",
+                                       "match_venue", "match_is_home",
                                        "fetch_path",
                                        "standings_cache") if k in st})
         st = {"seen": [], "started": False, "final": False,
@@ -2061,6 +2168,8 @@ def main():
         st["match_time"] = list(mtime)
     if cal_venue:
         st["match_venue"] = cal_venue
+    if cal_is_home is not None:
+        st["match_is_home"] = cal_is_home
     save_state(st)
 
     sync_stats_safe(st, match_url=match_url)
@@ -2101,7 +2210,7 @@ def main():
         except Exception:
             print("Ошибка блока таблиц (продолжаем):")
             print(traceback.format_exc())
-        post = announcement(t2 if OUR_IS_HOME else t1,
+        post = announcement(disp_name(t2 if OUR_IS_HOME else t1),
                             eff_date, TIME_STR, LOCATION, standings_text)
         print("---- АНОНС ----")
         send_with_photo(post, announce_photo())
@@ -2151,7 +2260,7 @@ def main():
             st["lineup"] = tk
             save_state(st)
 
-        events = build_events(md, html, proto, lineup, t1, t2)
+        events = build_events(md, html, proto, ev_md, lineup, t1, t2)
 
         start_ok = (t0 <= now < tend) if time_known else bool(events)
         if start_ok and st.get("started") != tk:
@@ -2244,6 +2353,10 @@ def main():
         nproto = jina(match_url + "?active=protocol", no_cache=bypass_now)
         if nproto:
             proto = nproto
+        if bypass_now or iter_n % MD_REREAD_MIN == 0:
+            n_ev = jina(match_url + "?active=events", no_cache=bypass_now)
+            if n_ev:
+                ev_md = n_ev
         nhtml = ""
         if bypass_now or iter_n % HTML_REREAD_MIN == 0:
             nhtml = jina_full_html(match_url, no_cache=bypass_now)
