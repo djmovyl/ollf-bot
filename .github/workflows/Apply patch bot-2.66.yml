@@ -1,0 +1,32 @@
+name: Apply patch bot-2.66
+
+on:
+  workflow_dispatch:
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Apply patch
+        run: python patch_bot_265c.py
+
+      - name: Commit and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet bot.py postgen.py; then
+            echo "Изменений нет — правки уже применены"
+          else
+            git add bot.py postgen.py
+            git commit -m "v2.66: счёт незакрытых ссылок в составе + чистка картинок в заявке"
+            git push
+          fi
