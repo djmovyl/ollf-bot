@@ -8,6 +8,13 @@ bot.py не изменяется: загрузчики, парсеры и send()
 player_numbers.json (база игровых номеров), h2h_years.json (годы
 матчей истории) и tables_cache.json (турнирная таблица, TTL 24 ч).
 
+v1.31: match_page_info собирает ВСЕ даты в шапке страницы матча и
+выбирает ближайшую будущую (в шапке есть и даты прошлых матчей —
+отсюда крэш KeyError: 'октября'); ключ месяца читается через .get
+с запасным словарём — крэш невозможен даже при нестандартном
+написании. _clean_name схлопывает повторяющиеся последовательности
+в именах из разорванных ссылок ('Банк ДОМ.РФ Банк ДОМ.РФ Казань' ->
+'Банк ДОМ.РФ Казань').
 v1.30: соперник определяется по team_id из строки календаря (пары
 команд ищутся до/после ссылки матча в окне строки) — фиксы «Молодости»
 из виджетов страницы матча. Дата и время матча берутся со страницы
@@ -34,7 +41,7 @@ MODE = os.environ.get("OPP_MODE", "prod").strip().strip('"')
 os.environ["BOT_MODE"] = MODE
 import bot
 
-VERSION = "opponent-1.30 (26.12.2026)"
+VERSION = "opponent-1.31 (26.12.2026)"
 OWN_STATE = "opponent_state.json"
 NUMBERS_FILE = "player_numbers.json"
 YEARS_FILE = "h2h_years.json"
@@ -55,6 +62,7 @@ MONTH_GEN = {1: "января", 2: "февраля", 3: "марта", 4: "апр
 
 FC_UNWRAP = re.compile(r"\[?!\[([^\]]*)\]\([^)]*\)\]?\(([^)]+)\)")
 ESC_MD = re.compile(r"\\([\-\.\|!\(\)\[\]\#_\*\~\>\+\,\;\:\/\"\' ])")
+DUP_SEQ = re.compile(r"\b(.+?)\s+\1\b")
 
 
 def fc_md_clean(s):
@@ -80,9 +88,18 @@ def fc_md_clean(s):
 
 
 def _clean_name(nm):
-    """Имя команды: бэкслэши в пробелы, схлопывание пробелов,
-    срез хвостов экранирования ('Банк ДОМ.РФ\\' -> 'Банк ДОМ.РФ')."""
-    return re.sub(r"\s+", " ", nm.replace("\\", " ")).strip()
+    """Имя команды: бэкслэши/скобки в пробелы, схлопывание пробелов
+    и повторяющихся последовательностей ('Банк ДОМ.РФ Банк ДОМ.РФ
+    Казань' -> 'Банк ДОМ.РФ Казань')."""
+    s = nm.replace("\\", " ")
+    s = re.sub(r"[!\[\]\(\)]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    for _ in range(3):
+        new = DUP_SEQ.sub(r"\1", s)
+        if new == s:
+            break
+        s = new
+    return s
 
 
 # --- Локальные парсеры команд (по team_id) -------------------------
@@ -387,26 +404,49 @@ def h2h_year_of(md):
     return None
 
 
+MONTH_NUM_FALLBACK = {"янв": 1, "фев": 2, "мар": 3, "апр": 4,
+                      "май": 5, "мая": 5, "июн": 6, "июл": 7,
+                      "авг": 8, "сен": 9, "сент": 9, "окт": 10,
+                      "ноя": 11, "нояб": 11, "дек": 12}
+
+
 def match_page_info(md, today):
     """Дата и время из шапки страницы матча ('27 декабря / 13:50').
-    Год на странице не указан — ближайший будущий."""
+    Дат в шапке может быть несколько (прошлые матчи) — выбираем
+    ближайшую будущую, иначе первую. Год на странице не указан —
+    ближайший будущий. Ключ месяца читается через .get — крэш
+    невозможен даже при нестандартном написании."""
     if not md:
         return None, None
     head = md[:2500]
-    dm = re.search(
-        r"\b(\d{1,2})\s+(января|февраля|марта|апреля|мая|июня|июля"
-        r"|августа|сентября|октября|ноября|декабря)\b", head, re.I)
     tm = re.search(r"\b(\d{1,2}):(\d{2})\b", head)
-    if not dm:
-        return None, ((int(tm.group(1)), int(tm.group(2)))
-                      if tm else None)
-    day, mon = int(dm.group(1)), MONTH_GEN[dm.group(2).lower()]
-    if mon < today.month or (mon == today.month and day < today.day):
-        year = today.year + 1
-    else:
-        year = today.year
-    return (year, mon, day), ((int(tm.group(1)), int(tm.group(2)))
-                              if tm else None)
+    time_t = (int(tm.group(1)), int(tm.group(2))) if tm else None
+    dm_re = re.compile(r"\b(\d{1,2})\s+([а-яё]+)\b", re.I)
+    dates = []
+    for dm in dm_re.finditer(head):
+        key = dm.group(2).lower().strip().rstrip(".,;: ")
+        mon = MONTH_GEN.get(key)
+        if mon is None:
+            mon = MONTH_NUM_FALLBACK.get(key[:4])
+        if mon is None:
+            continue
+        try:
+            day = int(dm.group(1))
+        except ValueError:
+            continue
+        if day > 31:
+            continue
+        if mon < today.month or (mon == today.month
+                                 and day < today.day):
+            year = today.year + 1
+        else:
+            year = today.year
+        dates.append((year, mon, day))
+    if not dates:
+        return None, time_t
+    future = [d for d in dates
+              if d >= (today.year, today.month, today.day)]
+    return (min(future) if future else dates[0]), time_t
 
 
 def find_our_match_local(cal_md, today):
@@ -558,7 +598,6 @@ def team_results(cal_md, name, today, limit=5):
                 continue
             nu = cand.upper()
             if tu in nu or nu in tu:
-                home = home
                 other = away_nm if cand == home_nm else home_nm
                 is_home = cand == home_nm
                 a, b = int(sm.group(1)), int(sm.group(2))
