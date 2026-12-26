@@ -66,6 +66,43 @@ jobs:
           # ANNOUNCE_PHOTO: ${{ secrets.ANNOUNCE_PHOTO }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
 
+      # ВРЕМЕННЫЙ ШАГ ДЛЯ ОТЛАДКИ ТАБЛИЦЫ: печатает в лог фрагменты
+      # tables_cache.json вокруг имён команд. Убрать, когда разбор
+      # standings будет подтверждён.
+      - name: Dump tables fragments
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          try:
+              d = json.load(open("tables_cache.json"))
+          except Exception as e:
+              print("tables_cache.json не найден:", e)
+              raise SystemExit
+          md = d.get("md", "")
+          print("Размер md:", len(md))
+          for key in ("ITPROVIDER", "ALTA", "ДОМ.РФ"):
+              start = 0
+              while True:
+                  i = md.find(key, start)
+                  if i < 0:
+                      break
+                  print("===== ФРАГМЕНТ ВОКРУГ", key,
+                        "| позиция", i)
+                  print(md[max(0, i - 400): i + 400])
+                  start = i + 1
+          PY
+
+      # ВРЕМЕННЫЙ ШАГ: файл tables_cache.json артефактом — скачать на
+      # странице запуска (блок Artifacts), если фрагментов в логе
+      # мало. Убрать вместе с шагом выше после отладки таблицы.
+      - name: Upload tables cache
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tables-cache
+          path: tables_cache.json
+
       - name: Save opponent state
         if: always()
         uses: actions/cache/save@v4
