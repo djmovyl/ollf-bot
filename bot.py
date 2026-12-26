@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.61 (27.12.2026)"
+VERSION = "bot-2.62 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -820,12 +820,10 @@ def find_location(texts, date_positions, quiet=False):
 def extract_match_info(md, html, t1, t2, quiet=False):
     """Дата/время/локация со страницы матча. Шапка без имени наших
     команд не считается (защита от чужих шапок). Даты в шапке могут
-    быть прошлых матчей (виджеты) — берём только НЕ прошедшие:
-    тот же или более поздний месяц/день текущего года (без переноса
-    года — иначе '22 ноября' с заглушкой года выглядела будущей).
-    Если непрошедших нет — берём ближайшую будущую с переносом года
-    (случай матчей в январе при декабрьском прогоне). Реплей
-    (_ALLOW_PAST_DATES) разрешает любые даты."""
+    быть виджетами прошлых матчей — непрошедшие даты текущего года
+    предпочтительны. Если ВСЕ найденные даты в прошлом — дату
+    возвращаем None (матч уходит в перепроверку), выдумывать год
+    переносом нельзя: виджет прошлого матча не завтрашний."""
     texts = [md]
     if html:
         texts.append(strip_tags(html))
@@ -858,17 +856,14 @@ def extract_match_info(md, html, t1, t2, quiet=False):
         good = cands
     else:
         good = [c for c in cands
-                if (c[2][1], c[2][2]) >= (today.month, today.day)]
+                if (c[2][1], c[2][2])
+                >= (today.month, today.day)]
         if not good:
-            bumped = [(c[0], c[1],
-                       (today.year + 1, c[2][1], c[2][2]), c[3])
-                      for c in cands]
-            good = sorted(bumped, key=lambda c: c[2])[:1]
-            if good:
-                print("Все шапки в прошлом — берём ближайшую будущую "
-                      "с переносом года:", good[0][2])
-    if not good:
-        return None, None, find_location(texts, date_positions, quiet)
+            print("Все даты шапки в прошлом (кандидаты:",
+                  [(c[2], c[3]) for c in cands[:5]],
+                  ") — дату не берём, перепроверим позже")
+            return None, None, find_location(texts, date_positions,
+                                             quiet)
     best = max(good, key=lambda c: (c[0], c[1]))
     if not quiet:
         print("Выбранная шапка:", best[2], best[3])
@@ -1535,12 +1530,12 @@ def line_date(s, today):
 
 
 def find_our_match(cal_md, today):
-    """Наш матч в календаре (формат Firecrawl): дата до 40 строк
-    вверх и до 15 вниз (заголовки туров разнесены), время и площадка
-    в окне 20 вверх/5 вниз. Площадка: короткая строка без цифр и
-    скобок; строки-тексты разорванных ссылок отбрасываются.
-    Приоритет: сегодня, затем ближайший будущий, затем ближайший
-    будущий без распознанной даты."""
+    """Наш матч в календаре (формат Firecrawl): дата до 200 строк
+    вверх и до 30 вниз (заголовки дней разнесены — день включает
+    матчи трёх групп), время и площадка в окне 20 вверх/5 вниз.
+    Площадка: короткая строка без цифр и скобок; строки-тексты
+    разорванных ссылок отбрасываются. Приоритет: сегодня, затем
+    ближайший будущий, затем ближайший будущий без даты."""
     cands = []
     lines = cal_md.splitlines()
     for i, raw in enumerate(lines):
@@ -1556,14 +1551,17 @@ def find_our_match(cal_md, today):
         ctx = " | ".join(x for _, x in nb)
         tm = re.search(r"\b(\d{1,2}):(\d{2})\b", ctx)
         date = None
-        for j in range(i, max(-1, i - 40), -1):
+        date_src = None
+        for j in range(i, max(-1, i - 200), -1):
             date = line_date(lines[j].strip(), today)
             if date:
+                date_src = lines[j].strip()[:100]
                 break
         if date is None:
-            for j in range(i + 1, min(len(lines), i + 16)):
+            for j in range(i + 1, min(len(lines), i + 30)):
                 date = line_date(lines[j].strip(), today)
                 if date:
+                    date_src = lines[j].strip()[:100] + " (ниже)"
                     break
         # Площадка: короткая строка без цифр/скобок; отбрасываем
         # строки-тексты разорванных ссылок (след. строка с '](')
@@ -1595,6 +1593,8 @@ def find_our_match(cal_md, today):
         print("Кандидат календаря:", s[:80], "| дата:", date,
               "| время:", tm.group(0) if tm else None,
               "| площадка:", venue, "| будущий:", "- : -" in ctx)
+        if date_src:
+            print("  дата из строки:", date_src)
         cands.append({"url": "https://ollf.ru/match/" + m.group(1),
                       "line": s, "date": date,
                       "time": (int(tm.group(1)), int(tm.group(2)))
