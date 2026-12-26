@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.65 (27.12.2026)"
+VERSION = "bot-2.66 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -413,11 +413,10 @@ def _merge_broken_links(md):
 
 
 def _merge_entry_lines(md):
-    """Склейка записи игрока Firecrawl в одну строку (v2.65b):
-    строка номера ('- 16') + незакрытая ссылка ('[![Фото](img)') +
-    строки имени и пометки ('Орлов Сергей', 'ВР') — до закрытия
-    ссылки по счёту скобок. Результат: '- 16 [![Фото](img) Орлов
-    Сергей ВР](url)' — под PAT_P с OPT_IMG."""
+    """Склейка записи игрока Firecrawl в одну строку (v2.66):
+    '- 16' + '[![Фото](img)' + 'Имя' + 'ВР](url)' -> одна строка.
+    Незакрытая ссылка — это '[' без парной '](', счёт ведём как
+    количество '[' минус количество вхождений ']('."""
     if not md:
         return md
     out = []
@@ -431,7 +430,7 @@ def _merge_entry_lines(md):
             j = i + 1
             while j < n:
                 merged += " " + lines[j].strip()
-                if merged.count("[") <= merged.count("]"):
+                if merged.count("[") - merged.count("](") <= 0:
                     break
                 j += 1
             out.append(merged)
@@ -1126,12 +1125,10 @@ def our_lineup(md, proto, our_name=None):
         if not text:
             continue
         text2 = fc_fix_md(text)
-        secs = parse_lineups(text2)
+        secs = parse_lineups(
+            _merge_entry_lines(_merge_broken_links(text2)))
         if not secs:
-            secs = parse_lineups(_merge_entry_lines(text2))
-        if not secs:
-            secs = parse_lineups(
-                _merge_entry_lines(_merge_broken_links(text2)))
+            secs = parse_lineups(text2)
         if not secs:
             continue
         print("Составы из", label, ":", [s[0] for s in secs][:8], "...")
