@@ -38,6 +38,7 @@ jobs:
             opponent_state.json
             player_numbers.json
             h2h_years.json
+            tables_cache.json
           key: opponent-state-${{ github.run_id }}
           restore-keys: |
             opponent-state-
@@ -57,6 +58,7 @@ jobs:
           TG_API_URL: ${{ secrets.TG_API_URL }}
           TG_PROXY_SECRET: ${{ secrets.TG_PROXY_SECRET }}
           JINA_API_KEY: ${{ secrets.JINA_API_KEY }}
+          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
           STREAM_URL: ${{ secrets.STREAM_URL }}
 
       - name: Save opponent state
@@ -67,4 +69,5 @@ jobs:
             opponent_state.json
             player_numbers.json
             h2h_years.json
+            tables_cache.json
           key: opponent-state-${{ github.run_id }}
