@@ -44,10 +44,9 @@ def wrap_calls(src, fname, report):
     картинок перед разбором. Сканирует скобки честно, до парной."""
     if fname == "bot.py":
         wrapper = 'parse_squad_stats(IMG_MD.sub(" ", %s))'
-        guard = 'IMG_MD.sub(" ", '
     else:
-        wrapper = "parse_squad_stats(re.sub(r'!\\[[^\\]]*\\]\\([^)]*\\)', ' ', %s))"
-        guard = "re.sub(r'!\\["
+        wrapper = ("parse_squad_stats(re.sub(r'!\\[[^\\]]*\\]\\([^)]*\\)',"
+                   " ' ', %s))")
     pos, n = 0, 0
     while True:
         idx = src.find("parse_squad_stats(", pos)
@@ -92,8 +91,15 @@ def wrap_calls(src, fname, report):
 src = load("bot.py")
 r_bot = []
 
-patch("VERSION 2.65 -> 2.66", 'VERSION = "bot-2.65 (27.12.2026)"',
-      'VERSION = "bot-2.66 (27.12.2026)"', r_bot)
+# --- версия 2.65 -> 2.66 ---
+if 'VERSION = "bot-2.66 (27.12.2026)"' in src:
+    r_bot.append("[SKIP] версия — уже 2.66")
+elif 'VERSION = "bot-2.65 (27.12.2026)"' in src:
+    src = src.replace('VERSION = "bot-2.65 (27.12.2026)"',
+                      'VERSION = "bot-2.66 (27.12.2026)"', 1)
+    r_bot.append("[ OK ] версия -> 2.66")
+else:
+    r_bot.append("[FAIL] строка VERSION не найдена")
 
 # --- _merge_entry_lines целиком ---
 MERGE = '''def _merge_entry_lines(md):
@@ -131,7 +137,7 @@ j = src.find("def _clean_name(nm):", i + 1) if i >= 0 else -1
 if i < 0 or j < 0:
     FAIL += 1
     r_bot.append("[FAIL] маркеры _merge_entry_lines не найдены")
-elif "на парной ']('" in src[i:j] or "']('" in src[i:j]:
+elif "']('" in src[i:j]:
     r_bot.append("[SKIP] _merge_entry_lines — уже новая версия")
 else:
     src = src[:i] + MERGE + src[j:]
@@ -159,8 +165,7 @@ else:
     FAIL += 1
     r_bot.append("[FAIL] our_lineup — фрагмент не найден")
 
-r_bot_src = wrap_calls(src, "bot.py", r_bot)
-src = r_bot_src
+src = wrap_calls(src, "bot.py", r_bot)
 
 print("---- bot.py ----")
 for r in r_bot:
@@ -187,7 +192,7 @@ if OLD_W in pg_src:
     pg_src = pg_src.replace(OLD_W, NEW_W)
     r_pg.append("[ OK ] заявка: картинки вычищаются до выбора слов,"
                 " сырые строки печатаются в лог")
-elif "raw_dbg" in pg_src or NEW_W in pg_src:
+elif NEW_W in pg_src:
     r_pg.append("[SKIP] заявка — уже применена")
 else:
     FAIL += 1
@@ -211,3 +216,4 @@ if not save("postgen.py", pg_src, "postgen.py.bak-1.6"):
 
 print("=" * 60)
 print("Итог: FAIL =", FAIL)
+sys.exit(0 if FAIL == 0 else 1)
