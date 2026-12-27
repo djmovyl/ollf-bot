@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.69 (27.12.2026)"
+VERSION = "bot-2.70 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1658,16 +1658,13 @@ def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None, bc_html=""):
               else "базовая страница")
     proto_evs = merge_events(md, proto, ev_md)
     if live_evs:
-        def _dup_live(e):
-            for l in live_evs:
-                if l["minute"] != e["minute"] or not l["players"]                         or not e["players"]:
-                    continue
-                if l["players"][0] != e["players"][0]:
-                    continue
-                if e["et"] == "card" or l["et"] == e["et"]:
-                    return True
-            return False
-        proto_evs = [e for e in proto_evs if not _dup_live(e)]
+        # v2.70: лента broadcast — единственный источник событий.
+        # Протокол и вкладка событий отдали фантомный гол (в матче
+        # 5901958: '17' Хаитов', которого нет), а их реальные события
+        # дублируют ленту. При живой ленте proto_evs отбрасываем.
+        print("proto_evs:", len(proto_evs),
+              "событий отброшено — приоритет у ленты broadcast (v2.70)")
+        proto_evs = []
     raw_evs = live_evs + proto_evs
     events = []
     seen = set()
