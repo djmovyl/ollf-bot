@@ -1,7 +1,13 @@
 # -*- coding: utf-8 -*-
-"""diag_live.py v4 — дамп вкладок лайв-матча через Firecrawl v2.
-Без cache-buster (он мог стать триггером WAF), с паузами между
-запросами и ретраями на заглушку SafeLine.
+"""diag_live.py v5 — дамп вкладок лайв-матча через Firecrawl v2.
+Вкладки матча: превью = ?active=history, протокол = ?active=protocol,
+онлайн = ?active=broadcast.
+Ключевые отличия от предыдущих версий:
+  - Firecrawl v2 (v1 закрыт: 410 ENDPOINT_REMOVED);
+  - waitFor 10000 — SafeLine WAF ОЛЛФ требует JS-челлендж, за 3 сек
+    браузер Firecrawl его не проходит (v4 упирался в заглушку);
+  - заголовок Authorization: Bearer — как в bot.py;
+  - без cache-buster, с паузами между запросами и ретраями на заглушку.
 MATCH_URL очищается от параметров.
 
 Запуск:  MATCH_URL=https://ollf.ru/match/5901958 python diag_live.py"""
@@ -47,14 +53,16 @@ def save(name, data):
 
 def fc_scrape(url):
     body = json.dumps({"url": url,
-                       "formats": ["markdown", "rawHtml"]}).encode()
+                       "formats": ["markdown", "rawHtml"],
+                       "waitFor": 10000,
+                       "timeout": 90000}).encode()
     req = urllib.request.Request(
         "https://api.firecrawl.dev/v2/scrape",
         data=body,
-        headers={"x-api-key": get_key(),
+        headers={"Authorization": "Bearer " + get_key(),
                  "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=90) as r:
+        with urllib.request.urlopen(req, timeout=120) as r:
             data = json.loads(r.read())
     except urllib.error.HTTPError as e:
         detail = (e.read() or b"")[:200].decode("utf-8", "replace")
