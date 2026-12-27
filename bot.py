@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.68 (27.12.2026)"
+VERSION = "bot-2.69 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1442,7 +1442,17 @@ def live_events(html):
                     "team_id": int(tm.group(1)) if tm else None,
                     "score": None})
     out.reverse()
-    return out
+    # v2.69: страховочная дедупликация (минута, тип, первый игрок)
+    _seen = set()
+    _ded = []
+    for e in out:
+        k = (e["minute"], e["et"],
+             e["players"][0] if e["players"] else "")
+        if k in _seen:
+            continue
+        _seen.add(k)
+        _ded.append(e)
+    return _ded
 
 
 def name_variants(name):
@@ -1648,12 +1658,16 @@ def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None, bc_html=""):
               else "базовая страница")
     proto_evs = merge_events(md, proto, ev_md)
     if live_evs:
-        proto_evs = [e for e in proto_evs
-                     if e["et"] != "card"
-                     or not any(l["minute"] == e["minute"]
-                                and l["players"] and e["players"]
-                                and l["players"][0] == e["players"][0]
-                                for l in live_evs)]
+        def _dup_live(e):
+            for l in live_evs:
+                if l["minute"] != e["minute"] or not l["players"]                         or not e["players"]:
+                    continue
+                if l["players"][0] != e["players"][0]:
+                    continue
+                if e["et"] == "card" or l["et"] == e["et"]:
+                    return True
+            return False
+        proto_evs = [e for e in proto_evs if not _dup_live(e)]
     raw_evs = live_evs + proto_evs
     events = []
     seen = set()
@@ -2131,7 +2145,8 @@ def replay_full():
         if e.get("assist"):
             info += " (пас: " + e["assist"] + ")"
         print("СОБЫТИЕ:", e["et"], str(e["minute"]) + "'",
-              info, e["score"], "| наши:", e["ours"])
+              info, e["score"], "| наши:", e["ours"],
+              "| tid:", e.get("team_id", "-"))
     if pg is None:
         print("postgen.py не найден — события пойдут фолбэк-форматом")
     st = {"seen": [], "last_tpl": None, "last_closer": None,
