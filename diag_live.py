@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""diag_live.py v2 — дамп вкладок лайв-матча по реальным адресам:
-превью  = ?active=history
-протокол = ?active=protocol
-онлайн   = ?active=broadcast
-Через Firecrawl v1 + x-api-key. К каждому URL добавляется
-cache-buster, чтобы дамп не отдавался из кэша.
-URL матча берётся из переменной окружения MATCH_URL.
+"""diag_live.py v3 — дамп вкладок лайв-матча по реальным адресам:
+превью   = ?active=history
+протокол  = ?active=protocol
+онлайн    = ?active=broadcast
+Через Firecrawl v2 + x-api-key (v1 закрыт: 410 ENDPOINT_REMOVED).
+MATCH_URL очищается от параметров — базовый URL матча без ?active=.
+К каждому URL добавляется cache-buster.
 
 Запуск:  MATCH_URL=https://ollf.ru/match/5901958 python diag_live.py"""
 
@@ -21,6 +21,8 @@ MATCH_URL = os.environ.get("MATCH_URL", "").strip().rstrip("/")
 if not MATCH_URL:
     print("[FAIL] MATCH_URL не задан — укажите URL страницы матча")
     sys.exit(1)
+# начисто: базовый URL без параметров
+MATCH_URL = MATCH_URL.split("?")[0]
 
 OUT = "diag_live"
 summary = []
@@ -45,17 +47,14 @@ def save(name, data):
 
 
 def bust(url):
-    sep = "&" if "?" in url else "?"
-    if "cb=" in url:
-        return url
-    return url + sep + "cb=" + str(int(time.time()))
+    return url + "&cb=" + str(int(time.time()))
 
 
 def fc_scrape(url):
     body = json.dumps({"url": url,
                        "formats": ["markdown", "rawHtml"]}).encode()
     req = urllib.request.Request(
-        "https://api.firecrawl.dev/v1/scrape",
+        "https://api.firecrawl.dev/v2/scrape",
         data=body,
         headers={"x-api-key": get_key(),
                  "Content-Type": "application/json"})
@@ -107,7 +106,6 @@ def dump_lines(name, max_lines):
 
 
 pages = [
-    ("preview", MATCH_URL),
     ("history", MATCH_URL + "?active=history"),
     ("protocol", MATCH_URL + "?active=protocol"),
     ("broadcast", MATCH_URL + "?active=broadcast"),
