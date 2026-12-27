@@ -1,17 +1,7 @@
 # -*- coding: utf-8 -*-
-"""patch_bot_267c.py — v2.67: живые события из вкладки 'Онлайн'.
-Сверка с реальным HTML (27.12.2026, ПОРТАЛ — ФК Регионы) показала:
-классы ленты совпадают с live_events; правки:
-  1. rawHtml вкладки ?active=broadcast качается в load_page_bundle
-     и в живом цикле (по расписанию HTML_REREAD_MIN) и подаётся
-     в live_events (с проверкой на валидную ленту);
-  2. в live_events иконка autogoal проверяется ДО goal — иначе
-     автогол распознаётся как обычный гол ('autogoal' содержит
-     'goal');
-  3. вкладка ?active=events сохраняется — она появляется после
-     финала и нужна реплеям;
-  4. версия бота -> bot-2.67.
-Firecrawl v2 не трогаем (v2 первым, v1 запасной — уже так).
+"""patch_bot_267c.py (исправл.) — v2.67: живые события из вкладки
+'Онлайн'. Шаг 9 ищет вызов build_events в живом цикле в двух вариантах
+переноса строки (однострочный и двухстрочный).
 Запуск рядом с bot.py:  python patch_bot_267c.py"""
 
 import io
@@ -61,8 +51,11 @@ NEW_1 = '''    proto = jina(match_url + "?active=protocol")
     lineup = our_lineup(md, proto, t1)'''
 n = src.count(OLD_1)
 if n == 0:
-    FAIL += 1
-    r.append("[FAIL] блок proto/ev_md/lineup не найден")
+    if NEW_1 in src:
+        r.append("[SKIP] качание broadcast — уже есть")
+    else:
+        FAIL += 1
+        r.append("[FAIL] блок proto/ev_md/lineup не найден")
 elif NEW_1 in src:
     r.append("[SKIP] качание broadcast — уже есть")
 else:
@@ -194,16 +187,24 @@ else:
     FAIL += 1
     r.append("[FAIL] блок nhtml в цикле не найден")
 
-# --- 9. вызов build_events в цикле ---
-OLD_9 = '''        events = build_events(md, html, proto, ev_md, lineup,
-                              t1, t2)'''
-NEW_9 = '''        events = build_events(md, html, proto, ev_md, lineup,
+# --- 9. вызов build_events в цикле (оба варианта переноса) ---
+NEW_9a = '''        events = build_events(md, html, proto, ev_md, lineup,
                               t1, t2, bc_html)'''
-if NEW_9 in src:
+NEW_9b = '''        events = build_events(md, html, proto, ev_md, lineup,
+                              t1, t2, bc_html)'''
+OLD_9a = '''        events = build_events(md, html, proto, ev_md, lineup,
+                              t1, t2)'''
+OLD_9b = '''        events = build_events(md, html, proto, ev_md, lineup, t1, t2)'''
+if NEW_9a in src or NEW_9b in src:
     r.append("[SKIP] вызов build_events в цикле — уже с bc_html")
-elif OLD_9 in src:
-    src = src.replace(OLD_9, NEW_9, 1)
-    r.append("[ OK ] цикл: bc_html передаётся в build_events")
+elif OLD_9a in src:
+    src = src.replace(OLD_9a, NEW_9a, 1)
+    r.append("[ OK ] цикл: bc_html передаётся в build_events "
+             "(двухстрочный)")
+elif OLD_9b in src:
+    src = src.replace(OLD_9b, NEW_9b, 1)
+    r.append("[ OK ] цикл: bc_html передаётся в build_events "
+             "(однострочный)")
 else:
     FAIL += 1
     r.append("[FAIL] вызов build_events в цикле не найден")
