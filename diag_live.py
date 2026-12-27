@@ -1,20 +1,18 @@
 # -*- coding: utf-8 -*-
-"""diag_live.py v5 — дамп вкладок лайв-матча через Firecrawl v2.
-Вкладки матча: превью = ?active=history, протокол = ?active=protocol,
-онлайн = ?active=broadcast.
-Ключевые отличия от предыдущих версий:
-  - Firecrawl v2 (v1 закрыт: 410 ENDPOINT_REMOVED);
-  - waitFor 10000 — SafeLine WAF ОЛЛФ требует JS-челлендж, за 3 сек
-    браузер Firecrawl его не проходит (v4 упирался в заглушку);
-  - заголовок Authorization: Bearer — как в bot.py;
-  - без cache-buster, с паузами между запросами и ретраями на заглушку.
-MATCH_URL очищается от параметров.
+"""diag_live.py v6 — сверка классов ленты вкладки 'Онлайн'.
+Качает ?active=broadcast через Firecrawl v2 (waitFor 10000 — обход
+SafeLine), сохраняет broadcast_fc.html и ПЕЧАТАЕТ В ЛОГ фрагменты
+реального HTML ленты: первые события со всеми классами. По этим
+фрагментам сверяем парсер live_events из bot.py.
+Второстепенно: список уникальных CSS-классов страницы со словом
+'event'/'broadcast'/'comment' — если лента размечена иначе, увидим.
 
-Запуск:  MATCH_URL=https://ollf.ru/match/5901958 python diag_live.py"""
+Запуск:  MATCH_URL=https://ollf.ru/match/5901957 python diag_live.py"""
 
 import io
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -27,10 +25,8 @@ if not MATCH_URL:
 MATCH_URL = MATCH_URL.split("?")[0]
 
 OUT = "diag_live"
-summary = []
-PAUSE = 25          # пауза между запросами, сек
-RETRIES = 2         # повторов при заглушке
-RETRY_WAIT = 40     # ожидание перед повтором, сек
+RETRIES = 2
+RETRY_WAIT = 40
 
 
 def get_key():
@@ -48,12 +44,12 @@ def save(name, data):
     with io.open(os.path.join(OUT, name), "wb") as f:
         f.write(data if isinstance(data, bytes)
                 else data.encode("utf-8"))
-    summary.append((name, len(data) if data else 0))
+    print("сохранён:", name, str(len(data)) + " симв.")
 
 
-def fc_scrape(url):
+def fc_scrape_raw(url):
     body = json.dumps({"url": url,
-                       "formats": ["markdown", "rawHtml"],
+                       "formats": ["rawHtml"],
                        "waitFor": 10000,
                        "timeout": 90000}).encode()
     req = urllib.request.Request(
@@ -67,94 +63,81 @@ def fc_scrape(url):
     except urllib.error.HTTPError as e:
         detail = (e.read() or b"")[:200].decode("utf-8", "replace")
         print("firecrawl: HTTP " + str(e.code) + " | " + detail)
-        return None
+        return ""
     except Exception as e:
         print("firecrawl: ОШИБКА " + repr(e)[:120])
-        return None
+        return ""
     doc = (data or {}).get("data") or {}
-    return {"markdown": doc.get("markdown") or "",
-            "rawHtml": doc.get("rawHtml") or ""}
+    return doc.get("rawHtml") or ""
 
 
 def is_waf(text):
     return "SafeLine" in text or "Security Detection" in text
 
 
-def scrape_clean(url, tag):
-    """Качает страницу, отбрасывая заглушки WAF."""
-    for attempt in range(1, RETRIES + 1):
-        doc = fc_scrape(url)
-        if not doc:
-            return None
-        md, raw = doc["markdown"], doc["rawHtml"]
-        total = len(md) + len(raw)
-        if total and not is_waf(md) and not is_waf(raw):
-            return doc
-        print(tag + ": заглушка WAF (попытка " + str(attempt)
-              + " из " + str(RETRIES) + "), жду "
-              + str(RETRY_WAIT) + " с и повторяю")
-        if attempt < RETRIES:
-            time.sleep(RETRY_WAIT)
-    return None
+raw = ""
+for attempt in range(1, RETRIES + 1):
+    raw = fc_scrape_raw(MATCH_URL + "?active=broadcast")
+    if raw and not is_waf(raw):
+        break
+    print("заглушка WAF (попытка " + str(attempt) + " из "
+          + str(RETRIES) + ")")
+    raw = ""
+    if attempt < RETRIES:
+        time.sleep(RETRY_WAIT)
 
+if not raw:
+    print("[FAIL] чистый rawHtml получить не удалось")
+    sys.exit(1)
 
-MARKERS = [
-    "Стартовые составы",
-    "ОНЛАЙН МАТЧА",
-    "Только события",
-    "Замена",
-    "Гол",
-    "Предупреждение",
-    "Тайм-аут",
-    "Удаление",
-    "Больше всех забил",
-]
+print("rawHtml вкладки Онлайн: " + str(len(raw)) + " симв.")
+save("broadcast_fc.html", raw)
 
+# --- 1. Проверка классов, под которые написан live_events ---
+CHECKS = ["match-broadcast__event", "event-ico", "comment-primary",
+          "comment-muted", "comment-logo", "event-min"]
+print("")
+print("---- ПРОВЕРКА КЛАССОВ live_events ----")
+for c in CHECKS:
+    n = raw.count(c)
+    print("| " + c + ": " + ("НАЙДЕН x" + str(n) if n else "НЕТ"))
+print("---- КОНЕЦ ПРОВЕРКИ ----")
 
-def dump_lines(name, max_lines):
-    p = os.path.join(OUT, name)
-    if not os.path.exists(p):
-        return
-    print("---- ДАМП: " + name + " ----")
-    with io.open(p, encoding="utf-8", errors="replace") as f:
-        text = f.read()
-    found = [m for m in MARKERS if m in text]
-    print("| маркеры: " + (", ".join(found) if found else "НЕТ"))
-    lines = text.splitlines()
-    print("| строк всего: " + str(len(lines)))
-    for line in lines[:max_lines]:
-        print("|", line.rstrip()[:200])
-    print("---- КОНЕЦ ДАМПА ----")
+# --- 2. Все уникальные классы со словами event/broadcast/comment ---
+attrs = re.findall(r'class="([^"]+)"', raw) + \
+    re.findall(r"class='([^']+)'", raw)
+uniq = {}
+for a in attrs:
+    for w in a.split():
+        low = w.lower()
+        if any(k in low for k in ("event", "broadcast", "comment",
+                                  "goal", "card", "subst")):
+            uniq[w] = uniq.get(w, 0) + 1
+print("")
+print("---- УНИКАЛЬНЫЕ КЛАССЫ СО СЛОВАМИ event/broadcast/ ----"
+      "comment/goal/card/subst ----")
+for w in sorted(uniq):
+    print("| " + w + "  x" + str(uniq[w]))
+print("---- КОНЕЦ СПИСКА ----")
 
-
-pages = [
-    ("history", MATCH_URL + "?active=history"),
-    ("protocol", MATCH_URL + "?active=protocol"),
-    ("broadcast", MATCH_URL + "?active=broadcast"),
-]
-
-for tag, url in pages:
-    print("=" * 60)
-    print("Страница [" + tag + "]: " + url)
-    doc = scrape_clean(url, tag)
-    if not doc:
-        print(tag + ": не удалось получить чистую страницу")
-        time.sleep(PAUSE)
-        continue
-    md, raw = doc["markdown"], doc["rawHtml"]
-    print("md: " + str(len(md)) + " симв. | rawHtml: " + str(len(raw))
-          + " симв.")
-    if md:
-        save(tag + "_fc.md", md)
-    if raw:
-        save(tag + "_fc.html", raw)
-    time.sleep(PAUSE)
-
-print("=" * 60)
-for tag, _ in pages:
-    dump_lines(tag + "_fc.md", 120)
-
-print("=" * 60)
-print("Собрано файлов:", len(summary))
-for name, size in summary:
-    print("  " + name + "  " + str(size) + " симв.")
+# --- 3. Первые блоки событий: полный HTML в лог ---
+print("")
+print("---- ПЕРВЫЕ БЛОКИ СОБЫТИЙ (HTML как есть) ----")
+pos = [m.start() for m in re.finditer(r"match-broadcast__event", raw)]
+if pos:
+    print("вхождений match-broadcast__event:", len(pos))
+    for i, p in enumerate(pos[:3]):
+        print("-- блок события №" + str(i + 1) + " --")
+        print(raw[p: p + 1500])
+else:
+    # лента размечена иначе — ищем зону вокруг первого имени игрока
+    m = re.search(r"Хайруллин|Зиганшин|события", raw, re.I)
+    if m:
+        print("match-broadcast__event не найден — зона вокруг первого "
+              "события (1200 симв. до и 2500 после):")
+        print(raw[max(0, m.start() - 1200): m.start() + 2500])
+    else:
+        print("match-broadcast__event и события не найдены — "
+              "последние 3000 символов rawHtml:")
+        print(raw[-3000:])
+print("---- КОНЕЦ ФРАГМЕНТОВ ----")
