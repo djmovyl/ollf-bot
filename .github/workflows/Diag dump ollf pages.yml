@@ -16,9 +16,21 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Check secrets
+        env:
+          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+          FIRECRAWL_KEY: ${{ secrets.FIRECRAWL_KEY }}
+          FIRECRAWL_TOKEN: ${{ secrets.FIRECRAWL_TOKEN }}
+        run: |
+          for v in FIRECRAWL_API_KEY FIRECRAWL_KEY FIRECRAWL_TOKEN; do
+            if [ -n "${!v}" ]; then echo "$v: задан"; else echo "$v: пусто"; fi
+          done
+
       - name: Collect pages
         env:
           FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+          FIRECRAWL_KEY: ${{ secrets.FIRECRAWL_KEY }}
+          FIRECRAWL_TOKEN: ${{ secrets.FIRECRAWL_TOKEN }}
         run: python diag_pages.py
 
       - name: Upload dump
