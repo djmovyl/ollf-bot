@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.67 (27.12.2026)"
+VERSION = "bot-2.68 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1132,9 +1132,11 @@ def our_lineup(md, proto, our_name=None):
         if not secs:
             continue
         print("Составы из", label, ":", [s[0] for s in secs][:8], "...")
+        _ou = (our_name or "").upper().strip()
         cand = [pl for t, pl in secs
                 if OUR_KEY.upper() in t.upper()
-                or (our_name and t.strip() == our_name.strip())]
+                or (_ou and (t.upper().strip() in _ou
+                             or _ou in t.upper().strip()))]
         if cand:
             best = max(cand, key=len)
             if len(best) >= 5:
@@ -1242,7 +1244,7 @@ def md_events(md):
             et = "card"
         else:
             et = "unknown"
-            print("НЕОПОЗНАННОЕ СОБЫТИЕ (для отладки):", s[:500])
+            pass  # отладочный принт выключен (v2.68)
         out.append({"et": et, "minute": minute, "tstr": tstr,
                     "players": players, "score": score[:],
                     "scoring": scoring})
