@@ -1,0 +1,34 @@
+name: Diag live pages
+
+on:
+  workflow_dispatch:
+    inputs:
+      match_url:
+        description: "URL страницы матча (https://ollf.ru/match/XXXXXXX)"
+        required: true
+        type: string
+
+jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Collect live pages
+        env:
+          FIRECRAWL_API_KEY: ${{ secrets.FIRECRAWL_API_KEY }}
+          MATCH_URL: ${{ inputs.match_url }}
+        run: python diag_live.py
+
+      - name: Upload dump
+        uses: actions/upload-artifact@v4
+        with:
+          name: ollf-live-dump
+          path: diag_live/
