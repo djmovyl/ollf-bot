@@ -1,6 +1,9 @@
 # -*- coding: utf-8 -*-
-"""diag_pages.py v2 — сначала щуп Firecrawl (перебор вариантов
-эндпоинта и заголовков), затем сбор страниц работающим вариантом.
+"""diag_pages.py v3 — дамп страниц заявки обеих команд через
+рабочий вариант Firecrawl. Исправлен баг v2 (в тело запроса был
+вшит MATCH_URL, из-за чего все дампы оказались страницей матча).
+Рабочий вариант щупа запоминается в diag/.fc_variant — повторные
+прогоны не тратят кредиты на перебор.
 
 Запуск:  python diag_pages.py"""
 
@@ -10,21 +13,14 @@ import os
 import sys
 import urllib.request
 import urllib.error
-import urllib.parse
 
-MATCH_URL = os.environ.get(
-    "DIAG_MATCH_URL", "https://ollf.ru/match/5905532")
-TABLES_URL = "https://ollf.ru/tournament/1067343/tables"
 APP_OUR = ("https://ollf.ru/tournament/1067343/teams/"
            "application?team_id=1381365")
 APP_RIVAL = ("https://ollf.ru/tournament/1067343/teams/"
              "application?team_id=1055645")
 
 OUT = "diag"
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 summary = []
-FC_WORKING = None  # индекс рабочего варианта
 
 
 def get_key():
@@ -36,20 +32,6 @@ def get_key():
     return ""
 
 
-def http_get(url, headers=None, timeout=45):
-    h = {"User-Agent": UA}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(url, headers=h)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read() if e.fp else b""
-    except Exception as e:
-        return -1, str(e).encode()
-
-
 def save(name, data):
     if not os.path.exists(OUT):
         os.makedirs(OUT)
@@ -59,40 +41,37 @@ def save(name, data):
     summary.append((name, len(data) if data else 0))
 
 
-# ================= щуп Firecrawl =================
 FC_VARIANTS = [
     ("v1 + x-api-key + formats",
      "https://api.firecrawl.dev/v1/scrape",
      lambda k: {"x-api-key": k, "Content-Type": "application/json"},
-     lambda: {"url": MATCH_URL,
-              "formats": ["markdown", "rawHtml"]}),
+     lambda url: {"url": url, "formats": ["markdown", "rawHtml"]}),
     ("v1 + Authorization Bearer + formats",
      "https://api.firecrawl.dev/v1/scrape",
      lambda k: {"Authorization": "Bearer " + k,
                 "Content-Type": "application/json"},
-     lambda: {"url": MATCH_URL,
-              "formats": ["markdown", "rawHtml"]}),
+     lambda url: {"url": url, "formats": ["markdown", "rawHtml"]}),
     ("v2 + x-api-key + formats",
      "https://api.firecrawl.dev/v2/scrape",
      lambda k: {"x-api-key": k, "Content-Type": "application/json"},
-     lambda: {"url": MATCH_URL,
-              "formats": ["markdown", "rawHtml"]}),
+     lambda url: {"url": url, "formats": ["markdown", "rawHtml"]}),
     ("v1 + x-api-key, без formats",
      "https://api.firecrawl.dev/v1/scrape",
      lambda k: {"x-api-key": k, "Content-Type": "application/json"},
-     lambda: {"url": MATCH_URL}),
+     lambda url: {"url": url}),
     ("v0 (legacy) + Authorization Bearer",
      "https://api.firecrawl.dev/v0/scrape",
      lambda k: {"Authorization": "Bearer " + k,
                 "Content-Type": "application/json"},
-     lambda: {"url": MATCH_URL}),
+     lambda url: {"url": url}),
 ]
+
+VAR_FILE = os.path.join(OUT, ".fc_variant")
 
 
 def fc_post(variant, url):
-    """Возвращает (ok, doc). variant — индекс в FC_VARIANTS."""
     name, endpoint, mk_headers, mk_body = FC_VARIANTS[variant]
-    body = json.dumps(mk_body()).encode()
+    body = json.dumps(mk_body(url)).encode()
     req = urllib.request.Request(
         endpoint, data=body, headers=mk_headers(get_key()))
     try:
@@ -102,39 +81,40 @@ def fc_post(variant, url):
         detail = (e.read() or b"")[:200].decode("utf-8", "replace")
         print("firecrawl щуп [" + name + "]: HTTP " + str(e.code)
               + " | " + detail)
-        return False, None
+        return None
     except Exception as e:
-        print("firecrawl щуп [" + name + "]: ОШИБКА "
-              + repr(e)[:120])
-        return False, None
+        print("firecrawl щуп [" + name + "]: ОШИБКА " + repr(e)[:120])
+        return None
     doc = (data or {}).get("data") or {}
     md = doc.get("markdown") or ""
     raw = doc.get("rawHtml") or ""
     if md or raw:
         print("firecrawl щуп [" + name + "]: РАБОТАЕТ | md "
               + str(len(md)) + " | rawHtml " + str(len(raw)))
-        return True, {"markdown": md, "rawHtml": raw}
+        return {"markdown": md, "rawHtml": raw}
     print("firecrawl щуп [" + name + "]: 200, но поля пусты | "
           + json.dumps(data)[:200])
-    return False, None
+    return None
 
 
 def firecrawl(url, tag):
-    global FC_WORKING
-    key = get_key()
-    if not key:
-        print("firecrawl: ключ не найден — " + tag + " пропущена")
-        return
-    if FC_WORKING is not None:
-        ok, doc = fc_post(FC_WORKING, url)
-    else:
-        ok, doc = False, None
+    doc = None
+    if os.path.exists(VAR_FILE):
+        vi = int(io.open(VAR_FILE).read().strip())
+        doc = fc_post(vi, url)
+        if doc is None:
+            print("запомненный вариант перестал работать —"
+                  " перебираем заново")
+            os.remove(VAR_FILE)
+    if doc is None:
         for vi in range(len(FC_VARIANTS)):
-            ok, doc = fc_post(vi, url)
-            if ok:
-                FC_WORKING = vi
+            doc = fc_post(vi, url)
+            if doc is not None:
+                save(".fc_variant", str(vi))
                 break
-    if not ok:
+    if doc is None:
+        print("firecrawl: ни один вариант не сработал — " + tag
+              + " не скачана")
         return
     md = doc.get("markdown") or ""
     raw = doc.get("rawHtml") or ""
@@ -142,33 +122,6 @@ def firecrawl(url, tag):
         save(tag + "_fc.md", md)
     if raw:
         save(tag + "_fc.html", raw)
-
-
-def jina(url, tag):
-    st, data = http_get("https://r.jina.ai/" + url)
-    print("jina: " + url + " -> " + str(st) + " " + str(len(data)))
-    if st == 200 and data:
-        save(tag + "_jina.md", data)
-
-
-def mirror(url, tag, kind):
-    if kind == "allorigins":
-        u = ("https://api.allorigins.win/raw?url="
-             + urllib.parse.quote(url, safe=""))
-    else:
-        u = ("https://api.codetabs.com/v1/proxy?quest="
-             + urllib.parse.quote(url, safe=""))
-    st, data = http_get(u)
-    print(kind + ": " + url + " -> " + str(st) + " " + str(len(data)))
-    if st == 200 and len(data) > 500:
-        save(tag + "_" + kind + ".html", data)
-
-
-def direct(url, tag):
-    st, data = http_get(url)
-    print("direct: " + url + " -> " + str(st) + " " + str(len(data)))
-    if st == 200 and len(data) > 500:
-        save(tag + "_direct.html", data)
 
 
 def dump_text(name, max_lines):
@@ -185,23 +138,10 @@ def dump_text(name, max_lines):
     print("---- КОНЕЦ ДАМПА ----")
 
 
-# ================= сбор =================
-direct(MATCH_URL, "match")
-mirror(MATCH_URL, "match", "allorigins")
-mirror(MATCH_URL, "match", "codetabs")
-jina(MATCH_URL, "match")
-firecrawl(MATCH_URL, "match")
-
-firecrawl(MATCH_URL + "?active=protocol", "protocol")
-firecrawl(MATCH_URL + "?active=events", "events")
-firecrawl(TABLES_URL, "tables")
 firecrawl(APP_OUR, "app_our")
-jina(APP_OUR, "app_our")
 firecrawl(APP_RIVAL, "app_rival")
 
-dump_text("app_our_fc.md", 200)
-dump_text("protocol_fc.md", 150)
-dump_text("events_fc.md", 100)
+dump_text("app_our_fc.md", 300)
 
 print("=" * 60)
 print("Собрано файлов:", len(summary))
