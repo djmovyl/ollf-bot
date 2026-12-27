@@ -1,7 +1,7 @@
 import os, re, time, json, hashlib, requests, traceback
 from datetime import datetime, timedelta, timezone
 
-VERSION = "bot-2.66 (27.12.2026)"
+VERSION = "bot-2.67 (27.12.2026)"
 
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHANNEL = os.environ.get("CHANNEL", "")
@@ -1410,7 +1410,9 @@ def live_events(html):
         if not mm or not im:
             continue
         ico = im.group(1).lower()
-        if "goal" in ico:
+        if "autogoal" in ico:
+            et = "autogoal"
+        elif "goal" in ico:
             et = "goal"
         elif "yellow" in ico or "yc" in ico:
             et = "yellow"
@@ -1606,7 +1608,7 @@ def render_post(ev):
     return None
 
 
-def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None):
+def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None, bc_html=""):
     """Сборка событий (v2.64): t1 — ВСЕГДА наша команда, t2 — соперник.
     Счёт страницы [хозяин, гость] нормализуется к [наши, соперник]
     через OUR_IS_HOME."""
@@ -1634,9 +1636,14 @@ def build_events(md, html, proto, ev_md, lineup, t1=None, t2=None):
     if page_score:
         norm_score = list(page_score) if OUR_IS_HOME \
             else [page_score[1], page_score[0]]
-    live_evs = live_events(html)
+    live_src = bc_html if (bc_html
+                           and "match-broadcast__event" in bc_html) \
+        else html
+    live_evs = live_events(live_src)
     if live_evs:
-        print("Лайв-события из HTML:", len(live_evs))
+        print("Лайв-события из HTML:", len(live_evs),
+              "| источник:", "broadcast" if live_src is bc_html
+              else "базовая страница")
     proto_evs = merge_events(md, proto, ev_md)
     if live_evs:
         proto_evs = [e for e in proto_evs
@@ -2068,6 +2075,7 @@ def load_page_bundle(match_url):
     standings = standings_with_cache(load_state(), t1, t2)
     proto = jina(match_url + "?active=protocol")
     ev_md = jina(match_url + "?active=events")
+    bc_html = jina_full_html(match_url + "?active=broadcast")
     # t1 — всегда наша команда (v2.64)
     lineup = our_lineup(md, proto, t1)
     if lineup:
@@ -2077,7 +2085,8 @@ def load_page_bundle(match_url):
     return {"md": md, "html": html, "t1": t1, "t2": t2,
             "mdate": mdate, "mtime": mtime, "time_str": time_str,
             "loc": loc, "standings": standings, "proto": proto,
-            "ev_md": ev_md, "lineup": lineup}
+            "ev_md": ev_md, "lineup": lineup,
+            "bc_html": bc_html}
 
 
 def replay_full():
@@ -2114,7 +2123,7 @@ def replay_full():
     send(started_post_text(t1, t2))
     time.sleep(2)
     events = build_events(b["md"], b["html"], b["proto"], b["ev_md"],
-                          b["lineup"], t1, t2)
+                          b["lineup"], t1, t2, b.get("bc_html", ""))
     for e in events:
         info = e["player"]
         if e.get("assist"):
@@ -2387,6 +2396,7 @@ def main():
 
     proto = jina(match_url + "?active=protocol")
     ev_md = jina(match_url + "?active=events")
+    bc_html = jina_full_html(match_url + "?active=broadcast")
     # t1 — всегда наша команда (v2.64)
     lineup = our_lineup(md, proto, t1)
 
@@ -2490,6 +2500,7 @@ def main():
     prev_sig = None
     stale_rounds = 0
     force_bypass = False
+    bc_html = ""
     while True:
         now = datetime.now(MSK)
         print("Живой цикл: итерация,", now.strftime("%H:%M"))
@@ -2505,7 +2516,8 @@ def main():
             st["lineup"] = tk
             save_state(st)
 
-        events = build_events(md, html, proto, ev_md, lineup, t1, t2)
+        events = build_events(md, html, proto, ev_md, lineup,
+                              t1, t2, bc_html)
 
         start_ok = (t0 <= now < tend) if time_known else bool(events)
         if start_ok and st.get("started") != tk:
@@ -2607,6 +2619,12 @@ def main():
             nhtml = jina_full_html(match_url, no_cache=bypass_now)
             if nhtml:
                 html = nhtml
+        nbc = ""
+        if bypass_now or iter_n % HTML_REREAD_MIN == 0:
+            nbc = jina_full_html(match_url + "?active=broadcast",
+                                 no_cache=bypass_now)
+            if nbc and "match-broadcast__event" in nbc:
+                bc_html = nbc
         if bypass_now or iter_n % MD_REREAD_MIN == 0:
             nmd = jina(match_url, must_contain="teams/application",
                        no_cache=bypass_now)
