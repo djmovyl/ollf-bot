@@ -1,11 +1,8 @@
 # -*- coding: utf-8 -*-
-"""diag_live.py v3 — дамп вкладок лайв-матча по реальным адресам:
-превью   = ?active=history
-протокол  = ?active=protocol
-онлайн    = ?active=broadcast
-Через Firecrawl v2 + x-api-key (v1 закрыт: 410 ENDPOINT_REMOVED).
-MATCH_URL очищается от параметров — базовый URL матча без ?active=.
-К каждому URL добавляется cache-buster.
+"""diag_live.py v4 — дамп вкладок лайв-матча через Firecrawl v2.
+Без cache-buster (он мог стать триггером WAF), с паузами между
+запросами и ретраями на заглушку SafeLine.
+MATCH_URL очищается от параметров.
 
 Запуск:  MATCH_URL=https://ollf.ru/match/5901958 python diag_live.py"""
 
@@ -19,13 +16,15 @@ import urllib.error
 
 MATCH_URL = os.environ.get("MATCH_URL", "").strip().rstrip("/")
 if not MATCH_URL:
-    print("[FAIL] MATCH_URL не задан — укажите URL страницы матча")
+    print("[FAIL] MATCH_URL не задан")
     sys.exit(1)
-# начисто: базовый URL без параметров
 MATCH_URL = MATCH_URL.split("?")[0]
 
 OUT = "diag_live"
 summary = []
+PAUSE = 25          # пауза между запросами, сек
+RETRIES = 2         # повторов при заглушке
+RETRY_WAIT = 40     # ожидание перед повтором, сек
 
 
 def get_key():
@@ -44,10 +43,6 @@ def save(name, data):
         f.write(data if isinstance(data, bytes)
                 else data.encode("utf-8"))
     summary.append((name, len(data) if data else 0))
-
-
-def bust(url):
-    return url + "&cb=" + str(int(time.time()))
 
 
 def fc_scrape(url):
@@ -73,16 +68,35 @@ def fc_scrape(url):
             "rawHtml": doc.get("rawHtml") or ""}
 
 
+def is_waf(text):
+    return "SafeLine" in text or "Security Detection" in text
+
+
+def scrape_clean(url, tag):
+    """Качает страницу, отбрасывая заглушки WAF."""
+    for attempt in range(1, RETRIES + 1):
+        doc = fc_scrape(url)
+        if not doc:
+            return None
+        md, raw = doc["markdown"], doc["rawHtml"]
+        total = len(md) + len(raw)
+        if total and not is_waf(md) and not is_waf(raw):
+            return doc
+        print(tag + ": заглушка WAF (попытка " + str(attempt)
+              + " из " + str(RETRIES) + "), жду "
+              + str(RETRY_WAIT) + " с и повторяю")
+        if attempt < RETRIES:
+            time.sleep(RETRY_WAIT)
+    return None
+
+
 MARKERS = [
     "Стартовые составы",
     "ОНЛАЙН МАТЧА",
-    "Онлайн матча",
     "Только события",
     "Замена",
     "Гол",
     "Предупреждение",
-    "Жёлтая",
-    "Желтая",
     "Тайм-аут",
     "Удаление",
     "Больше всех забил",
@@ -112,11 +126,12 @@ pages = [
 ]
 
 for tag, url in pages:
-    url = bust(url)
     print("=" * 60)
     print("Страница [" + tag + "]: " + url)
-    doc = fc_scrape(url)
+    doc = scrape_clean(url, tag)
     if not doc:
+        print(tag + ": не удалось получить чистую страницу")
+        time.sleep(PAUSE)
         continue
     md, raw = doc["markdown"], doc["rawHtml"]
     print("md: " + str(len(md)) + " симв. | rawHtml: " + str(len(raw))
@@ -125,6 +140,7 @@ for tag, url in pages:
         save(tag + "_fc.md", md)
     if raw:
         save(tag + "_fc.html", raw)
+    time.sleep(PAUSE)
 
 print("=" * 60)
 for tag, _ in pages:
